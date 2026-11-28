@@ -319,64 +319,37 @@ def pay():
         return redirect(url_for("checkout"))
 
     return redirect(checkout_url)
-
 @app.route("/payment/success")
 @login_required
 def payment_success():
-    # Log what Safepay actually sent back so you can see which param carries
-    # your order reference. Check your terminal after a sandbox payment.
-    app.logger.info("payment_success query: %s", dict(request.args))
+    # Safepay redirects back with GET params (or POST, check your actual situation)
+    request_sig = request.args.get("sig")  # or request.form.get("sig")
+    request_tracker = request.args.get("tracker")  # or request.form.get("tracker")
 
-    order_ref = request.args.get("order_ref")
-    tracker = (
-        request.args.get("tracker")
-        or request.args.get("beacon")
-        or request.args.get("token")
-    )
+    # Use Safepay SDK for verification
+    is_valid = safepay.is_signature_valid({
+        "sig": request_sig,
+        "tracker": request_tracker
+    })
 
-    order = None
-    if order_ref:
-        order = db.session.execute(
-            db.select(Order).where(
-                Order.order_ref == order_ref, Order.user_id == current_user.id
-            )
-        ).scalar()
-    if not order and tracker:
-        order = db.session.execute(
-            db.select(Order).where(
-                Order.tracker_token == tracker, Order.user_id == current_user.id
-            )
-        ).scalar()
-    if not order:
-        # Fallback: most recent pending order for this user — good enough for
-        # local testing where webhooks can't reach localhost.
-        order = db.session.execute(
-            db.select(Order)
-            .where(Order.user_id == current_user.id, Order.status == "pending")
-            .order_by(Order.created_at.desc())
-        ).scalars().first()
-
-    if not order:
-        flash("Order not found.")
+    if not is_valid:
+        flash("Invalid payment signature.")
         return redirect(url_for("home"))
 
-    # ===== TEMPORARY LOCAL/VERCEL TESTING WORKAROUND =====
-    # Marks the order paid on redirect. REMOVE BEFORE PRODUCTION:
-    # anyone can hit /payment/success?order_ref=... and get a free order.
-    if not order.paid:
+    # Signature valid, find order by tracker
+    order = db.session.execute(
+        db.select(Order).where(Order.tracker_token == request_tracker, 
+                               Order.user_id == current_user.id)
+    ).scalar()
+
+    if order and not order.paid:
         order.paid = True
         order.status = "paid"
         order.paid_at = datetime.utcnow()
-        db.session.execute(
-            db.delete(Cart).where(Cart.user_id == current_user.id)
-        )
+        db.session.execute(db.delete(Cart).where(Cart.user_id == current_user.id))
         db.session.commit()
-    # ===== END TEMPORARY WORKAROUND =====
 
-    if order.paid:
-        flash("Payment received. Thank you for your order!")
-    else:
-        flash("Payment is being confirmed. We'll email you shortly.")
+    flash("Payment received. Thank you for your order!")
     return redirect(url_for("home"))
 
 
