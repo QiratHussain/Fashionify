@@ -1,3 +1,4 @@
+import asyncio
 import os
 import time
 from dotenv import load_dotenv
@@ -256,6 +257,15 @@ def checkout():
 @app.route("/pay", methods=["POST"])
 @login_required
 def pay():
+    # WORKAROUND: safepay_python calls asyncio.get_event_loop() internally,
+    # but Flask runs this route in a worker thread which has no event loop
+    # on Python 3.12+. Create/set one for this thread before touching the SDK.
+    try:
+        loop = asyncio.get_event_loop()
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+
     items = get_cart_items()
     if not items:
         flash("Your cart is empty.")
@@ -264,8 +274,6 @@ def pay():
     total_rupees = sum(item.product.price for item in items)
     order_ref = f"ORDER-{current_user.id}-{int(time.time())}"
 
-    # Record the order BEFORE talking to the gateway, so a webhook that
-    # arrives after a user closes the tab still has something to update.
     order = Order(
         user_id=current_user.id,
         items_json=serialize_items(items),
@@ -278,7 +286,7 @@ def pay():
     # Step 1: tracker token
     try:
         payment_response = safepay.set_payment_details({
-            "amount": to_gateway_amount(total_rupees),   # paisa
+            "amount": to_gateway_amount(total_rupees),
             "currency": "PKR",
         })
         token = payment_response["data"]["token"]
