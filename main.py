@@ -1,19 +1,25 @@
 import os
+import time
 from dotenv import load_dotenv
-from flask import Flask, render_template, redirect, url_for, request, flash
+from flask import (
+    Flask, render_template, redirect, url_for, request, flash, abort
+)
 from flask_bootstrap import Bootstrap5
-from flask_login import UserMixin,LoginManager,login_user,logout_user,current_user,login_required
+from flask_login import (
+    UserMixin, LoginManager, login_user, logout_user,
+    current_user, login_required,
+)
 from flask_sqlalchemy import SQLAlchemy
 from flask_wtf import FlaskForm
-from sqlalchemy import Integer, String, Float, ForeignKey
+from flask_wtf.csrf import CSRFProtect
+from sqlalchemy import Integer, String, Float, ForeignKey, DateTime, Boolean
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from werkzeug.security import generate_password_hash, check_password_hash
 from wtforms import StringField, SubmitField, PasswordField
 from wtforms.validators import DataRequired, Email, Length
 from safepay_python.safepay import Safepay
-import time
-from flask_wtf.csrf import CSRFProtect  
+from datetime import datetime
 
 load_dotenv()
 
@@ -21,12 +27,6 @@ app = Flask(__name__)
 
 # -------------------------------- CONFIG --------------------------------
 def get_db_uri() -> str:
-    """Turn the Neon URL into one SQLAlchemy can use with the pg8000 driver.
-    Neon gives: postgresql://user:pass@host/db?sslmode=require
-    - the driver name must be postgresql+pg8000
-    - pg8000 rejects the sslmode/channel_binding params, so the query string is
-      dropped and SSL is switched on through ssl_context below instead.
-    """
     url = make_url(os.environ["DATABASE_URL"])
     url = url.set(drivername="postgresql+pg8000", query={})
     return url.render_as_string(hide_password=False)
@@ -36,45 +36,31 @@ app.config["SECRET_KEY"] = os.getenv("CSRF")
 app.config["WTF_CSRF_TIME_LIMIT"] = None
 app.config["SQLALCHEMY_DATABASE_URI"] = get_db_uri()
 app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
-    "connect_args": {
-        "ssl_context": True,  # same as in testdb.py
-        "timeout": 30,        # Neon may need a while to wake up from suspend
-    },
-    "pool_size": 3,           # small pool: light on an old, slow machine
+    "connect_args": {"ssl_context": True, "timeout": 30},
+    "pool_size": 3,
     "max_overflow": 2,
-    "pool_pre_ping": True,    # test a connection before using it
-    "pool_recycle": 300,      # Neon drops idle connections, so refresh them
+    "pool_pre_ping": True,
+    "pool_recycle": 300,
 }
 
 csrf = CSRFProtect(app)
 Bootstrap5(app)
+
 # -------------------------------- PAYMENT GATEWAY --------------------------------
 safepay = Safepay({
-    "environment": "sandbox",
-    "apiKey": os.getenv("API_KEY") ,
+    "environment": "sandbox",                       # switch to "production" at launch
+    "apiKey": os.getenv("API_KEY"),
     "v1Secret": os.getenv("SECRET_API_KEY"),
     "webhookSecret": os.getenv("WEBHOOK_SECRET"),
 })
 
-# # Step 1: Set payment details to get a tracker token
-# payment_response = safepay.set_payment_details({
-#     "amount": 10000,      # Amount (e.g., 10,000 PKR)
-#     "currency": "PKR"     # Supported: "PKR" or "USD"
-# })
-# token = payment_response["data"]["token"]
+# Safepay PKR is in paisa. Store prices as Rupees in DB, convert only at the gateway.
+PKR_TO_PAISA = 100
 
-# # Step 2: Generate the checkout URL
-# checkout_url = safepay.get_checkout_url({
-#     "beacon": token,
-#     "cancelUrl": "https://fashionify-z8quguqn1-empire-e560.vercel.app/",
-#     "redirectUrl": "https://fashionify-z8quguqn1-empire-e560.vercel.app/",
-#     "orderId": "ORDER-101",  # Your internal order reference
-#     "source": "custom",
-#     "webhooks": True         # Enable webhook notifications
-# })
 
-# # Redirect the customer to `checkout_url`
-# print("Redirect user to:", checkout_url)
+def to_gateway_amount(rupees: float) -> int:
+    return int(round(rupees * PKR_TO_PAISA))
+
 
 # -------------------------------- FORMS --------------------------------
 class RegisterForm(FlaskForm):
@@ -89,10 +75,12 @@ class LoginForm(FlaskForm):
     password = PasswordField("Password", validators=[DataRequired()])
     submit = SubmitField("Login!")
 
-# -------------------------------- DATABASE -----------------------------
 
+# -------------------------------- DATABASE -----------------------------
 class Base(DeclarativeBase):
     pass
+
+
 db = SQLAlchemy(model_class=Base)
 db.init_app(app)
 
@@ -121,23 +109,59 @@ class Cart(db.Model):
     product_id: Mapped[int] = mapped_column(ForeignKey("products.id"), nullable=False)
     product: Mapped["Product"] = relationship("Product")
 
+
+class Order(db.Model):
+    """One row per checkout attempt. Source of truth for 'did the user pay?'."""
+    __tablename__ = "orders"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
+
+    # Items snapshot: JSON string of [{name, price, qty}] so cart changes later
+    # don't mutate what the order says.
+    items_json: Mapped[str] = mapped_column(String(4000), nullable=False)
+
+    amount_rupees: Mapped[float] = mapped_column(Float, nullable=False)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False, default="PKR")
+
+    # Safepay identifiers
+    tracker_token: Mapped[str] = mapped_column(String(200), nullable=True)
+    order_ref: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
+
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
+    # pending | paid | failed | cancelled
+
+    paid: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    paid_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
+
+
 with app.app_context():
     db.create_all()
 
 # -------------------------------- LOGIN MANAGER --------------------------------
 login_manager = LoginManager()
 login_manager.init_app(app)
-login_manager.login_view = "login"  # @login_required sends guests here
+login_manager.login_view = "login"
+
 
 @login_manager.user_loader
 def load_user(user_id):
     return db.session.get(User, int(user_id))
+
 
 # -------------------------------- HELPERS --------------------------------
 def get_cart_items():
     return db.session.execute(
         db.select(Cart).where(Cart.user_id == current_user.id)
     ).scalars().all()
+
+
+def serialize_items(items):
+    import json
+    return json.dumps([
+        {"name": i.name, "price": i.product.price, "product_id": i.product_id}
+        for i in items
+    ])
 
 
 # -------------------------------- ROUTES --------------------------------
@@ -155,9 +179,6 @@ def signup():
         if user:
             flash("User already present. Try logging in.")
             return redirect(url_for("login"))
-
-        # Explicit pbkdf2: newer Werkzeug defaults to scrypt, which needs a lot
-        # of memory and may not be available on an old Python/OpenSSL build.
         hashed_password = generate_password_hash(
             reg_form.password.data, method="pbkdf2:sha256", salt_length=8
         )
@@ -166,8 +187,8 @@ def signup():
         db.session.commit()
         login_user(new_user)
         return redirect(url_for("home"))
-
     return render_template("signup.html", user=current_user, form=reg_form)
+
 
 @app.route("/login", methods=["POST", "GET"])
 def login():
@@ -199,17 +220,15 @@ def search():
         db.select(Product).where(Product.title.ilike(f"%{searched_item}%"))
     ).scalars().all()
     return render_template(
-        "product.html", user=current_user, product_name=searched_item, items=products_list
+        "product.html", user=current_user,
+        product_name=searched_item, items=products_list,
     )
 
 
 @app.route("/cart/add/<int:item_id>", methods=["POST"])
 @login_required
 def add_to_cart(item_id):
-    if not current_user.is_authenticated:
-        flash("Log in to add item to cart")
-        return redirect(url_for("login"))
-    product = db.get_or_404(Product, item_id)  # 404 if the product doesn't exist
+    product = db.get_or_404(Product, item_id)
     db.session.add(Cart(name=product.title, user_id=current_user.id, product_id=product.id))
     db.session.commit()
     flash(f"{product.title} added to cart ✓")
@@ -219,7 +238,7 @@ def add_to_cart(item_id):
 @app.route("/buy/<int:item_id>", methods=["POST"])
 @login_required
 def buy(item_id):
-    # TODO: checkout logic
+    # TODO: add item, skip cart, go straight to /checkout
     return redirect(request.referrer or url_for("search"))
 
 
@@ -228,8 +247,11 @@ def buy(item_id):
 def checkout():
     items = get_cart_items()
     total = sum(item.product.price for item in items)
-    return render_template("checkout.html", items=items, total=total, user=current_user)
-    
+    return render_template(
+        "checkout.html", items=items, total=total, user=current_user
+    )
+
+
 # ---------------------------------- PAYMENT ROUTES --------------------------------------
 @app.route("/pay", methods=["POST"])
 @login_required
@@ -239,49 +261,165 @@ def pay():
         flash("Your cart is empty.")
         return redirect(url_for("checkout"))
 
-    total = sum(item.product.price for item in items)
+    total_rupees = sum(item.product.price for item in items)
+    order_ref = f"ORDER-{current_user.id}-{int(time.time())}"
 
-    # Step 1: create a tracker token with the real cart total
-    payment_response = safepay.set_payment_details({
-        "amount": int(total),   # check Safepay docs: some gateways want the smallest unit
-        "currency": "PKR",
-    })
-    token = payment_response["data"]["token"]
+    # Record the order BEFORE talking to the gateway, so a webhook that
+    # arrives after a user closes the tab still has something to update.
+    order = Order(
+        user_id=current_user.id,
+        items_json=serialize_items(items),
+        amount_rupees=total_rupees,
+        order_ref=order_ref,
+    )
+    db.session.add(order)
+    db.session.commit()
 
-    # Step 2: build the checkout URL
+    # Step 1: tracker token
+    try:
+        payment_response = safepay.set_payment_details({
+            "amount": to_gateway_amount(total_rupees),   # paisa
+            "currency": "PKR",
+        })
+        token = payment_response["data"]["token"]
+    except Exception as exc:
+        order.status = "failed"
+        db.session.commit()
+        app.logger.exception("Safepay set_payment_details failed: %s", exc)
+        flash("Could not start payment. Please try again.")
+        return redirect(url_for("checkout"))
+
+    order.tracker_token = token
+    db.session.commit()
+
+    # Step 2: checkout URL
     base_url = request.host_url.rstrip("/")
-    checkout_url = safepay.get_checkout_url({
-        "beacon": token,
-        "cancelUrl": f"{base_url}{url_for('checkout')}",
-        "redirectUrl": f"{base_url}{url_for('payment_success')}",
-        "orderId": f"ORDER-{current_user.id}-{int(time.time())}",
-        "source": "custom",
-        "webhooks": True,
-    })
+    try:
+        checkout_url = safepay.get_checkout_url({
+            "beacon": token,
+            "cancelUrl": f"{base_url}{url_for('payment_cancel', order_ref=order_ref)}",
+            "redirectUrl": f"{base_url}{url_for('payment_success', order_ref=order_ref)}",
+            "orderId": order_ref,
+            "source": "custom",
+            "webhooks": True,
+        })
+    except Exception as exc:
+        order.status = "failed"
+        db.session.commit()
+        app.logger.exception("Safepay get_checkout_url failed: %s", exc)
+        flash("Could not start payment. Please try again.")
+        return redirect(url_for("checkout"))
 
-    # Step 3: send the customer to Safepay
     return redirect(checkout_url)
 
 
 @app.route("/payment/success")
 @login_required
 def payment_success():
-    flash("Payment received. Thank you for your order!")
+    order_ref = request.args.get("order_ref")
+    order = db.session.execute(
+        db.select(Order).where(Order.order_ref == order_ref, Order.user_id == current_user.id)
+    ).scalar()
+
+    if not order:
+        flash("Order not found.")
+        return redirect(url_for("home"))
+
+    # The redirect is NOT proof of payment — the webhook is. Only clear the
+    # cart if the webhook already marked it paid.
+    if order.paid:
+        # Cart was already cleared by the webhook; just show success.
+        flash("Payment received. Thank you for your order!")
+    else:
+        flash("Payment is being confirmed. We'll email you shortly.")
     return redirect(url_for("home"))
 
 
+@app.route("/payment/cancel")
+@login_required
+def payment_cancel():
+    order_ref = request.args.get("order_ref")
+    order = db.session.execute(
+        db.select(Order).where(Order.order_ref == order_ref, Order.user_id == current_user.id)
+    ).scalar()
+    if order and order.status == "pending":
+        order.status = "cancelled"
+        db.session.commit()
+    flash("Payment cancelled.")
+    return redirect(url_for("checkout"))
+
+
 @app.route("/webhook", methods=["POST"])
-@csrf.exempt 
+@csrf.exempt
 def webhook():
-    data = request.json
-    print(data)
+    """
+    Safepay → you. This is the ONLY trustworthy signal that payment succeeded.
+    """
+    raw = request.get_data(as_text=True)     # raw body, before parsing
+    signature = request.headers.get("X-SFPY-SIGNATURE", "")
+
+    # 1. Verify the signature. If your SDK exposes a helper use it; otherwise
+    #    HMAC-SHA256 the raw body with WEBHOOK_SECRET and compare.
+    try:
+        import hmac, hashlib
+        expected = hmac.new(
+            os.getenv("WEBHOOK_SECRET", "").encode(),
+            raw.encode(),
+            hashlib.sha256,
+        ).hexdigest()
+        if not hmac.compare_digest(expected, signature):
+            app.logger.warning("Webhook signature mismatch")
+            return {"status": "invalid signature"}, 400
+    except Exception as exc:
+        app.logger.exception("Webhook verify error: %s", exc)
+        return {"status": "error"}, 400
+
+    data = request.get_json(silent=True) or {}
+    app.logger.info("Safepay webhook: %s", data)
+
+    # 2. Find the order. Safepay puts your orderId in the payload — field name
+    #    varies by API version; adjust to whatever your sandbox actually sends.
+    order_ref = (
+        data.get("orderId")
+        or data.get("order_id")
+        or (data.get("data") or {}).get("orderId")
+    )
+    status = (
+        data.get("state")
+        or data.get("status")
+        or (data.get("data") or {}).get("state")
+    )
+
+    if not order_ref:
+        return {"status": "no order ref"}, 200
+
+    order = db.session.execute(
+        db.select(Order).where(Order.order_ref == order_ref)
+    ).scalar()
+    if not order:
+        return {"status": "unknown order"}, 200
+
+    # Idempotent: webhooks can be retried.
+    if order.paid:
+        return {"status": "already paid"}, 200
+
+    if str(status).lower() in ("paid", "succeeded", "completed", "authorized"):
+        order.paid = True
+        order.status = "paid"
+        order.paid_at = datetime.utcnow()
+
+        # Clear this user's cart only now — the money is actually in.
+        db.session.execute(
+            db.delete(Cart).where(Cart.user_id == order.user_id)
+        )
+        db.session.commit()
+    elif str(status).lower() in ("failed", "declined", "cancelled", "canceled"):
+        order.status = "failed" if "fail" in str(status).lower() else "cancelled"
+        db.session.commit()
 
     return {"status": "received"}, 200
 
+
 # ------------------------------------------------------------------------
 if __name__ == "__main__":
-    app.run()
-
-# TODO: 8. buy page
-# TODO: 12. thankyou page
-# TODO: 19. check inventory
+    app.run(debug=True)
