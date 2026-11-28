@@ -13,7 +13,7 @@ from wtforms import StringField, SubmitField, PasswordField
 from wtforms.validators import DataRequired, Email, Length
 from safepay_python.safepay import Safepay
 import time
-
+from flask_wtf.csrf import CSRFProtect  
 
 load_dotenv()
 
@@ -45,6 +45,8 @@ app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
     "pool_pre_ping": True,    # test a connection before using it
     "pool_recycle": 300,      # Neon drops idle connections, so refresh them
 }
+
+csrf = CSRFProtect(app)
 Bootstrap5(app)
 # -------------------------------- PAYMENT GATEWAY --------------------------------
 safepay = Safepay({
@@ -269,6 +271,7 @@ def payment_success():
 
 
 @app.route("/webhook", methods=["POST"])
+@csrf.exempt 
 def webhook():
     data = request.json
     print(data)
