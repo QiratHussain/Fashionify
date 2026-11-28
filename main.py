@@ -320,23 +320,47 @@ def pay():
 
     return redirect(checkout_url)
 
-
 @app.route("/payment/success")
 @login_required
 def payment_success():
+    # Log what Safepay actually sent back so you can see which param carries
+    # your order reference. Check your terminal after a sandbox payment.
+    app.logger.info("payment_success query: %s", dict(request.args))
+
     order_ref = request.args.get("order_ref")
-    order = db.session.execute(
-        db.select(Order).where(Order.order_ref == order_ref, Order.user_id == current_user.id)
-    ).scalar()
+    tracker = (
+        request.args.get("tracker")
+        or request.args.get("beacon")
+        or request.args.get("token")
+    )
+
+    order = None
+    if order_ref:
+        order = db.session.execute(
+            db.select(Order).where(
+                Order.order_ref == order_ref, Order.user_id == current_user.id
+            )
+        ).scalar()
+    if not order and tracker:
+        order = db.session.execute(
+            db.select(Order).where(
+                Order.tracker_token == tracker, Order.user_id == current_user.id
+            )
+        ).scalar()
+    if not order:
+        # Fallback: most recent pending order for this user — good enough for
+        # local testing where webhooks can't reach localhost.
+        order = db.session.execute(
+            db.select(Order)
+            .where(Order.user_id == current_user.id, Order.status == "pending")
+            .order_by(Order.created_at.desc())
+        ).scalars().first()
 
     if not order:
         flash("Order not found.")
         return redirect(url_for("home"))
 
-    # The redirect is NOT proof of payment — the webhook is. Only clear the
-    # cart if the webhook already marked it paid.
     if order.paid:
-        # Cart was already cleared by the webhook; just show success.
         flash("Payment received. Thank you for your order!")
     else:
         flash("Payment is being confirmed. We'll email you shortly.")
