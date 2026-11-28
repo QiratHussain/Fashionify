@@ -360,6 +360,19 @@ def payment_success():
         flash("Order not found.")
         return redirect(url_for("home"))
 
+    # ===== TEMPORARY LOCAL/VERCEL TESTING WORKAROUND =====
+    # Marks the order paid on redirect. REMOVE BEFORE PRODUCTION:
+    # anyone can hit /payment/success?order_ref=... and get a free order.
+    if not order.paid:
+        order.paid = True
+        order.status = "paid"
+        order.paid_at = datetime.utcnow()
+        db.session.execute(
+            db.delete(Cart).where(Cart.user_id == current_user.id)
+        )
+        db.session.commit()
+    # ===== END TEMPORARY WORKAROUND =====
+
     if order.paid:
         flash("Payment received. Thank you for your order!")
     else:
