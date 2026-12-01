@@ -395,6 +395,7 @@ def payment_success():
     return redirect(url_for("home"))
 
 @app.route("/payment/cancel", methods=["GET", "POST"])
+@csrf.exempt
 @login_required
 def payment_cancel():
     order_ref = request.values.get("order_ref") \
