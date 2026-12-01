@@ -414,68 +414,113 @@ def payment_cancel():
     flash("Payment cancelled.")
     return redirect(url_for("checkout"))
 
+import base64
+import hmac
+import hashlib
+from datetime import datetime, timezone
 
 @app.route("/webhook", methods=["POST"])
 @csrf.exempt
 def webhook():
-    raw = request.get_data(as_text=True)
+    # 1. Get raw body and signature headers
+    raw_body = request.get_data()  # Must use bytes, cannot parse JSON first
     signature = request.headers.get("X-SFPY-SIGNATURE", "")
+    timestamp = request.headers.get("X-SFPY-TIMESTAMP", "")
+    event_id = request.headers.get("X-SFPY-EVENT-ID", "")
 
-    # 1. Verify using the SDK's official helper (NOT a plain HMAC of the body).
+    # 2. Verify timestamp validity (prevent replay attacks, recommend ±5 minutes)
     try:
-        is_valid = safepay.verify_webhook_signature(raw, signature)
+        ts = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        now = datetime.now(timezone.utc)
+        if abs((now - ts).total_seconds()) > 300:
+            app.logger.warning("Webhook timestamp too old: %s", timestamp)
+            return {"status": "stale timestamp"}, 400
+    except (ValueError, TypeError):
+        app.logger.warning("Invalid timestamp header: %s", timestamp)
+        return {"status": "invalid timestamp"}, 400
+
+    # 3. Signature verification: signed message = timestamp + '.' + raw body
+    #    Secret key is Base64 encoded, needs decoding first
+    try:
+        secret = base64.b64decode(os.environ["WEBHOOK_SECRET"])
+        mac = hmac.new(secret, digestmod=hashlib.sha256)
+        mac.update(timestamp.encode())
+        mac.update(b".")
+        mac.update(raw_body)
+        expected = "sha256=" + mac.hexdigest()
     except Exception:
-        app.logger.exception("Webhook signature helper failed")
+        app.logger.exception("Webhook signature computation failed")
         return {"status": "error"}, 400
-    if not is_valid:
-        app.logger.warning("Webhook signature mismatch")
+
+    if not hmac.compare_digest(expected, signature):
+        app.logger.warning(
+            "Webhook signature mismatch. expected=%s got=%s",
+            expected, signature
+        )
         return {"status": "invalid signature"}, 400
 
+    # 4. Signature verified, now parse JSON
     data = request.get_json(silent=True) or {}
-    app.logger.info("Safepay webhook: %s", data)
+    app.logger.info("Safepay webhook verified: %s", data)
 
-    # 2. Extract order ref + status (field names vary — keep your fallbacks).
+    # 5. Extract order reference and status
+    #    Safepay webhook payload structure example:
+    #    {"notification": {"tracker": "...", "state": "PAID", ...}, ...}
+    notification = data.get("notification") or {}
     order_ref = (
-        data.get("orderId")
+        notification.get("order_id")
+        or data.get("orderId")
         or data.get("order_id")
+        or notification.get("tracker")
         or data.get("tracker")
-        or (data.get("data") or {}).get("orderId")
     )
     status = (
-        data.get("state")
+        notification.get("state")
+        or data.get("state")
         or data.get("status")
-        or (data.get("data") or {}).get("state")
     )
 
     if not order_ref:
+        app.logger.warning("Webhook missing order reference: %s", data)
         return {"status": "no order ref"}, 200
 
+    # 6. Find order: match by order_ref first, fall back to tracker_token
     order = db.session.execute(
         db.select(Order).where(Order.order_ref == order_ref)
     ).scalar()
     if not order:
-        # Try by tracker token as a fallback.
         order = db.session.execute(
             db.select(Order).where(Order.tracker_token == order_ref)
         ).scalar()
     if not order:
+        app.logger.warning("Webhook unknown order ref: %s", order_ref)
         return {"status": "unknown order"}, 200
 
+    # 7. Idempotency: Safepay may retry the same webhook
     if order.paid:
         return {"status": "already paid"}, 200
 
-    if str(status).lower() in ("paid", "succeeded", "completed", "authorized"):
+    # 8. Update order status based on status
+    status_lower = str(status).lower() if status else ""
+    if status_lower in ("paid", "succeeded", "completed", "authorized"):
         order.paid = True
         order.status = "paid"
         order.paid_at = datetime.utcnow()
-        db.session.execute(db.delete(Cart).where(Cart.user_id == order.user_id))
+        # Only clear cart when payment truly succeeds
+        db.session.execute(
+            db.delete(Cart).where(Cart.user_id == order.user_id)
+        )
         db.session.commit()
-    elif str(status).lower() in ("failed", "declined", "cancelled", "canceled"):
-        order.status = "failed" if "fail" in str(status).lower() else "cancelled"
+        app.logger.info("Order %s marked as paid, cart cleared", order.order_ref)
+    elif status_lower in ("failed", "declined", "cancelled", "canceled"):
+        order.status = "failed" if "fail" in status_lower or "decline" in status_lower else "cancelled"
         db.session.commit()
+        app.logger.info("Order %s marked as %s", order.order_ref, order.status)
+    else:
+        app.logger.warning("Unknown webhook status '%s' for order %s", status, order.order_ref)
 
     return {"status": "received"}, 200
-
-# ------------------------------------------------------------------------
+    
+#----------------------------------------------------------------------------------
 if __name__ == "__main__":
     app.run(debug=True)
