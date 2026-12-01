@@ -320,15 +320,16 @@ def pay():
 
     return redirect(checkout_url)
 
+
 @app.route("/payment/success", methods=["GET", "POST"])
-@csrf.exempt                       # Safepay POSTs back, no CSRF token
+@csrf.exempt
 @login_required
 def payment_success():
-    # Safepay can send params as query string OR form body
-    src = request.values           # merges args + form
+    src = request.values
 
     request_sig     = src.get("sig") or src.get("signature")
-    request_tracker = src.get("tracker") or src.get("beacon")
+    request_tracker = src.get("tracker") or src.get("beacon") \
+                      or src.get("tracker_token")
     order_ref       = src.get("order_id") or src.get("orderId") \
                       or request.args.get("order_ref")
 
@@ -338,7 +339,7 @@ def payment_success():
         dict(request.form), dict(request.args),
     )
 
-    # --- Locate the order first, so we can log/redirect even if sig fails ---
+    # ---- Locate order: order_ref, then tracker, then latest pending for user ----
     order = None
     if order_ref:
         order = db.session.execute(
@@ -354,8 +355,15 @@ def payment_success():
                 Order.user_id == current_user.id,
             )
         ).scalar()
+    if order is None:
+        # Last-ditch: the most recent pending order for this user.
+        order = db.session.execute(
+            db.select(Order)
+            .where(Order.user_id == current_user.id, Order.status == "pending")
+            .order_by(Order.created_at.desc())
+        ).scalars().first()
 
-    # --- Signature verification (wrapped so a bad payload never 500s) ---
+    # ---- Try to verify signature ONLY if Safepay actually gave us one ----
     is_valid = False
     if request_sig and request_tracker:
         try:
@@ -367,27 +375,24 @@ def payment_success():
             app.logger.exception("Safepay signature verification raised")
             is_valid = False
 
-    if not is_valid:
-        app.logger.warning(
-            "Invalid/missing Safepay signature (order_ref=%s). "
-            "Relying on webhook to finalize payment.", order_ref,
-        )
-        flash("We couldn't verify the payment signature — "
-              "your order will be confirmed once Safepay notifies us.")
-        return redirect(url_for("home"))
-
-    if order and not order.paid:
+    if is_valid and order and not order.paid:
         order.paid = True
         order.status = "paid"
         order.paid_at = datetime.utcnow()
-        db.session.execute(
-            db.delete(Cart).where(Cart.user_id == current_user.id)
-        )
+        db.session.execute(db.delete(Cart).where(Cart.user_id == current_user.id))
         db.session.commit()
+        flash("Payment received. Thank you for your order!")
+        return redirect(url_for("home"))
 
-    flash("Payment received. Thank you for your order!")
+    # ---- Signature missing or invalid: DON'T accuse the user. ----
+    # The webhook is the authoritative source; confirm there.
+    if order:
+        app.logger.info(
+            "payment_success: deferring order_ref=%s to webhook (sig_valid=%s)",
+            order.order_ref, is_valid,
+        )
+    flash("Payment submitted. Your order will be confirmed once Safepay notifies us.")
     return redirect(url_for("home"))
-
 
 @app.route("/payment/cancel", methods=["GET", "POST"])
 @login_required
