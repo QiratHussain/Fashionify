@@ -388,16 +388,23 @@ def payment_success():
     flash("Payment received. Thank you for your order!")
     return redirect(url_for("home"))
 
-@app.route("/payment/cancel")
+
+@app.route("/payment/cancel", methods=["GET", "POST"])
 @login_required
 def payment_cancel():
-    order_ref = request.args.get("order_ref")
-    order = db.session.execute(
-        db.select(Order).where(Order.order_ref == order_ref, Order.user_id == current_user.id)
-    ).scalar()
-    if order and order.status == "pending":
-        order.status = "cancelled"
-        db.session.commit()
+    order_ref = request.values.get("order_ref") \
+                or request.values.get("orderId") \
+                or request.values.get("order_id")
+    if order_ref:
+        order = db.session.execute(
+            db.select(Order).where(
+                Order.order_ref == order_ref,
+                Order.user_id == current_user.id,
+            )
+        ).scalar()
+        if order and order.status == "pending":
+            order.status = "cancelled"
+            db.session.commit()
     flash("Payment cancelled.")
     return redirect(url_for("checkout"))
 
