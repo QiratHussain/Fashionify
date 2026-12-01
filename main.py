@@ -417,36 +417,27 @@ def payment_cancel():
 @app.route("/webhook", methods=["POST"])
 @csrf.exempt
 def webhook():
-    """
-    Safepay → you. This is the ONLY trustworthy signal that payment succeeded.
-    """
-    raw = request.get_data(as_text=True)     # raw body, before parsing
+    raw = request.get_data(as_text=True)
     signature = request.headers.get("X-SFPY-SIGNATURE", "")
 
-    # 1. Verify the signature. If your SDK exposes a helper use it; otherwise
-    #    HMAC-SHA256 the raw body with WEBHOOK_SECRET and compare.
+    # 1. Verify using the SDK's official helper (NOT a plain HMAC of the body).
     try:
-        import hmac, hashlib
-        expected = hmac.new(
-            os.getenv("WEBHOOK_SECRET", "").encode(),
-            raw.encode(),
-            hashlib.sha256,
-        ).hexdigest()
-        if not hmac.compare_digest(expected, signature):
-            app.logger.warning("Webhook signature mismatch")
-            return {"status": "invalid signature"}, 400
-    except Exception as exc:
-        app.logger.exception("Webhook verify error: %s", exc)
+        is_valid = safepay.verify_webhook_signature(raw, signature)
+    except Exception:
+        app.logger.exception("Webhook signature helper failed")
         return {"status": "error"}, 400
+    if not is_valid:
+        app.logger.warning("Webhook signature mismatch")
+        return {"status": "invalid signature"}, 400
 
     data = request.get_json(silent=True) or {}
     app.logger.info("Safepay webhook: %s", data)
 
-    # 2. Find the order. Safepay puts your orderId in the payload — field name
-    #    varies by API version; adjust to whatever your sandbox actually sends.
+    # 2. Extract order ref + status (field names vary — keep your fallbacks).
     order_ref = (
         data.get("orderId")
         or data.get("order_id")
+        or data.get("tracker")
         or (data.get("data") or {}).get("orderId")
     )
     status = (
@@ -462,9 +453,13 @@ def webhook():
         db.select(Order).where(Order.order_ref == order_ref)
     ).scalar()
     if not order:
+        # Try by tracker token as a fallback.
+        order = db.session.execute(
+            db.select(Order).where(Order.tracker_token == order_ref)
+        ).scalar()
+    if not order:
         return {"status": "unknown order"}, 200
 
-    # Idempotent: webhooks can be retried.
     if order.paid:
         return {"status": "already paid"}, 200
 
@@ -472,18 +467,13 @@ def webhook():
         order.paid = True
         order.status = "paid"
         order.paid_at = datetime.utcnow()
-
-        # Clear this user's cart only now — the money is actually in.
-        db.session.execute(
-            db.delete(Cart).where(Cart.user_id == order.user_id)
-        )
+        db.session.execute(db.delete(Cart).where(Cart.user_id == order.user_id))
         db.session.commit()
     elif str(status).lower() in ("failed", "declined", "cancelled", "canceled"):
         order.status = "failed" if "fail" in str(status).lower() else "cancelled"
         db.session.commit()
 
     return {"status": "received"}, 200
-
 
 # ------------------------------------------------------------------------
 if __name__ == "__main__":
