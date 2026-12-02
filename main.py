@@ -15,6 +15,11 @@ from werkzeug.security import generate_password_hash, check_password_hash
 from wtforms import StringField, SubmitField, PasswordField
 from wtforms.validators import DataRequired, Email, Length
 from safepay_python.safepay import Safepay
+from datetime import datetime, timezone
+import base64
+import hmac
+import hashlib
+import json
 from datetime import datetime
 
 load_dotenv()
@@ -315,8 +320,6 @@ def pay():
 
     return redirect(checkout_url)
 
-import json
-from datetime import datetime
 
 @app.route("/payment/success", methods=["GET", "POST"])
 @csrf.exempt
@@ -399,21 +402,20 @@ def payment_cancel():
     flash("Payment cancelled.")
     return redirect(url_for("checkout"))
 
-import base64
-import hmac
-import hashlib
-from datetime import datetime, timezone
-
 @app.route("/webhook", methods=["POST"])
 @csrf.exempt
 def webhook():
-    # 1. Get raw body and signature headers
-    raw_body = request.get_data()  # Must use bytes, cannot parse JSON first
-    signature = request.headers.get("X-SFPY-SIGNATURE", "")
-    timestamp = request.headers.get("X-SFPY-TIMESTAMP", "")
-    event_id = request.headers.get("X-SFPY-EVENT-ID", "")
+    # 1. Must get raw body before any JSON parsing
+    raw_body = request.get_data()
+    signature = request.headers.get("x-sfpy-signature", "")
+    timestamp = request.headers.get("x-sfpy-timestamp", "")
 
-    # 2. Verify timestamp validity (prevent replay attacks, recommend ±5 minutes)
+    app.logger.info(
+        "Webhook received: sig_present=%s ts=%s body_len=%d",
+        bool(signature), timestamp, len(raw_body),
+    )
+
+    # 2. Validate timestamp to prevent replay attacks (±5 minutes)
     try:
         ts = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
         now = datetime.now(timezone.utc)
@@ -424,8 +426,7 @@ def webhook():
         app.logger.warning("Invalid timestamp header: %s", timestamp)
         return {"status": "invalid timestamp"}, 400
 
-    # 3. Signature verification: signed message = timestamp + '.' + raw body
-    #    Secret key is Base64 encoded, needs decoding first
+    # 3. Verify signature: secret is Base64, signed message = timestamp + '.' + raw body
     try:
         secret = base64.b64decode(os.environ["WEBHOOK_SECRET"])
         mac = hmac.new(secret, digestmod=hashlib.sha256)
@@ -440,69 +441,55 @@ def webhook():
     if not hmac.compare_digest(expected, signature):
         app.logger.warning(
             "Webhook signature mismatch. expected=%s got=%s",
-            expected, signature
+            expected, signature,
         )
         return {"status": "invalid signature"}, 400
 
-    # 4. Signature verified, now parse JSON
+    # 4. Signature valid, now parse JSON
     data = request.get_json(silent=True) or {}
     app.logger.info("Safepay webhook verified: %s", data)
 
-    # 5. Extract order reference and status
-    #    Safepay webhook payload structure example:
-    #    {"notification": {"tracker": "...", "state": "PAID", ...}, ...}
+    # 5. Safepay webhook structure: {"notification": {"tracker": "...", "state": "PAID", ...}}
     notification = data.get("notification") or {}
-    order_ref = (
-        notification.get("order_id")
-        or data.get("orderId")
-        or data.get("order_id")
-        or notification.get("tracker")
+    tracker = (
+        notification.get("tracker")
         or data.get("tracker")
     )
-    status = (
-        notification.get("state")
-        or data.get("state")
-        or data.get("status")
-    )
+    state = (notification.get("state") or data.get("state") or "").lower()
 
-    if not order_ref:
-        app.logger.warning("Webhook missing order reference: %s", data)
-        return {"status": "no order ref"}, 200
+    if not tracker:
+        app.logger.warning("Webhook missing tracker: %s", data)
+        return {"status": "no tracker"}, 200
 
-    # 6. Find order: match by order_ref first, fall back to tracker_token
+    # 6. Match order by tracker_token (this is the identifier Safepay reliably sends back)
     order = db.session.execute(
-        db.select(Order).where(Order.order_ref == order_ref)
+        db.select(Order).where(Order.tracker_token == tracker)
     ).scalar()
+
     if not order:
-        order = db.session.execute(
-            db.select(Order).where(Order.tracker_token == order_ref)
-        ).scalar()
-    if not order:
-        app.logger.warning("Webhook unknown order ref: %s", order_ref)
+        app.logger.warning("Webhook unknown tracker: %s", tracker)
         return {"status": "unknown order"}, 200
 
-    # 7. Idempotency: Safepay may retry the same webhook
+    # 7. Idempotency: already paid, do nothing
     if order.paid:
         return {"status": "already paid"}, 200
 
-    # 8. Update order status based on status
-    status_lower = str(status).lower() if status else ""
-    if status_lower in ("paid", "succeeded", "completed", "authorized"):
+    # 8. Update status based on state
+    if state in ("paid", "succeeded", "completed", "authorized"):
         order.paid = True
         order.status = "paid"
         order.paid_at = datetime.utcnow()
-        # Only clear cart when payment truly succeeds
         db.session.execute(
             db.delete(Cart).where(Cart.user_id == order.user_id)
         )
         db.session.commit()
-        app.logger.info("Order %s marked as paid, cart cleared", order.order_ref)
-    elif status_lower in ("failed", "declined", "cancelled", "canceled"):
-        order.status = "failed" if "fail" in status_lower or "decline" in status_lower else "cancelled"
+        app.logger.info("Order %s marked as paid via webhook, cart cleared", order.order_ref)
+    elif state in ("failed", "declined", "cancelled", "canceled"):
+        order.status = "failed" if "fail" in state or "decline" in state else "cancelled"
         db.session.commit()
         app.logger.info("Order %s marked as %s", order.order_ref, order.status)
     else:
-        app.logger.warning("Unknown webhook status '%s' for order %s", status, order.order_ref)
+        app.logger.warning("Unknown webhook state '%s' for order %s", state, order.order_ref)
 
     return {"status": "received"}, 200
     
