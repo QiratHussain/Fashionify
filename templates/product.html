@@ -121,20 +121,4 @@
                 <p class="product-price">Rs {{ item.price }}</p>
 
                 <div class="card-actions">
-<form action="{{ url_for('add_to_cart', item_id=item.id) }}" method="POST">
-  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-  <button>Add to cart</button>
-</form>
-                    <form action="/buy/{{item.id}}" method="post">
-                        <button type="submit" class="btn btn-buy">Buy</button>
-                    </form>
-                </div>
-            </article>
-        </li>
-        {% endfor %}
-    </ul>
-    {% else %}
-    <p class="not-found">Not found</p>
-    {% endif %}
-</main>
-{% endblock %}
+                    <form action
