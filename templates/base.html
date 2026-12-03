@@ -5,7 +5,6 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{% block title %}Fashionify{% endblock %}</title>
     <style>
-        
         /* Color Palette & Base Reset */
         :root {
             --bg-white: #ffffff;
@@ -143,62 +142,70 @@
             color: var(--text-muted);
         }
 
-        .toast {
-    position: fixed;
-    bottom: 24px;
-    right: 24px;
-    background: linear-gradient(45deg, #d87093, #9370db);
-    color: #fff;
-    padding: 0.8rem 1.2rem;
-    border-radius: 10px;
-    font-size: 0.95rem;
-    font-weight: 500;
-    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.2);
-    z-index: 1000;
-    animation: toast-in-out 3s ease forwards;
-}
+        /* Toasts — stacked, bottom-up, no overlap */
+        .toast-stack {
+            position: fixed;
+            bottom: 24px;
+            right: 24px;
+            display: flex;
+            flex-direction: column-reverse;
+            gap: 8px;
+            z-index: 1000;
+        }
 
-@keyframes toast-in-out {
-    0%   { opacity: 0; transform: translateY(20px); }
-    10%  { opacity: 1; transform: translateY(0); }
-    80%  { opacity: 1; transform: translateY(0); }
-    100% { opacity: 0; transform: translateY(20px); visibility: hidden; }
-}
-.search-container {
-    display: flex;
-    width: 100%;           /* Stretches across its parent container */
-    max-width: 700px;      /* Controls how "long" the bar gets on large screens */
-    margin: 20px auto;     /* Centers the search bar on the page */
-  }
-  
-  .search-input {
-    flex: 1;               /* Forces the input to take up all remaining width */
-    padding: 12px 18px;
-    font-size: 16px;
-    border: 2px solid #ccc;
-    border-right: none;    /* Removes double border next to button */
-    border-radius: 25px 0 0 25px; /* Rounds the left corners */
-    outline: none;
-  }
-  
-  .search-input:focus {
-    border-color: #b565a7; /* Highlights border when typing */
-  }
-  
-  .search-button {
-    padding: 12px 24px;
-    font-size: 16px;
-    background-color: #b565a7;
-    color: white;
-    border: 2px solid #b565a7;
-    border-radius: 0 25px 25px 0; /* Rounds the right corners */
-    cursor: pointer;
-  }
-  
-  .search-button:hover {
-    background-color: #b565a7;
-  }
-  
+        .toast {
+            background: linear-gradient(45deg, #d87093, #9370db);
+            color: #fff;
+            padding: 0.8rem 1.2rem;
+            border-radius: 10px;
+            font-size: 0.95rem;
+            font-weight: 500;
+            box-shadow: 0 6px 16px rgba(0, 0, 0, 0.2);
+            animation: toast-in-out 3s ease forwards;
+        }
+
+        @keyframes toast-in-out {
+            0%   { opacity: 0; transform: translateY(20px); }
+            10%  { opacity: 1; transform: translateY(0); }
+            80%  { opacity: 1; transform: translateY(0); }
+            100% { opacity: 0; transform: translateY(20px); visibility: hidden; }
+        }
+
+        .search-container {
+            display: flex;
+            width: 100%;
+            max-width: 700px;
+            margin: 20px auto;
+        }
+
+        .search-input {
+            flex: 1;
+            padding: 12px 18px;
+            font-size: 16px;
+            border: 2px solid #ccc;
+            border-right: none;
+            border-radius: 25px 0 0 25px;
+            outline: none;
+        }
+
+        .search-input:focus {
+            border-color: #b565a7;
+        }
+
+        .search-button {
+            padding: 12px 24px;
+            font-size: 16px;
+            background-color: #b565a7;
+            color: white;
+            border: 2px solid #b565a7;
+            border-radius: 0 25px 25px 0;
+            cursor: pointer;
+        }
+
+        .search-button:hover {
+            background-color: #b565a7;
+        }
+
         {% block style %}
         {% endblock %}
     </style>
@@ -207,31 +214,34 @@
 
     <!-- Header -->
     <header>
-        <a href="/" class="brand-logo">Fashionify</a>
+        <a href="{{ url_for('home') }}" class="brand-logo">Fashionify</a>
         <nav>
             <ul>
                 {% if user.is_authenticated %}
-                <li><a href="/logout">Logout</a></li>
-                <li><a href="/checkout" class="cart-link">My Cart</a></li>
+                <li><a href="{{ url_for('logout') }}">Logout</a></li>
+                <li><a href="{{ url_for('cart') }}" class="cart-link">My Cart</a></li>
                 {% else %}
-                <li><a href="/login">Login</a></li>
-                <li><a href="/signup">Signup</a></li>
+                <li><a href="{{ url_for('login') }}">Login</a></li>
+                <li><a href="{{ url_for('signup') }}">Signup</a></li>
                 {% endif %}
             </ul>
         </nav>
     </header>
-<section>
-    {% with messages = get_flashed_messages() %}
-    {% if messages %}
-        {% for message in messages %}
-            <div class="toast">{{ message }}</div>
-        {% endfor %}
-    {% endif %}
-{% endwith %}
-</section>
-{% block content %}
-{% endblock %}
 
+    <section>
+        {% with messages = get_flashed_messages() %}
+        {% if messages %}
+            <div class="toast-stack">
+                {% for message in messages %}
+                    <div class="toast">{{ message }}</div>
+                {% endfor %}
+            </div>
+        {% endif %}
+        {% endwith %}
+    </section>
+
+    {% block content %}
+    {% endblock %}
 
     <!-- Footer -->
     <footer>
