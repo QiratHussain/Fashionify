@@ -56,7 +56,6 @@
     margin-top: auto;
 }
 
-/* Buttons */
 .card-actions {
     display: flex;
     gap: 0.5rem;
@@ -121,4 +120,21 @@
                 <p class="product-price">Rs {{ item.price }}</p>
 
                 <div class="card-actions">
-                    <form action
+                    <form action="{{ url_for('add_to_cart', item_id=item.id) }}" method="POST">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <button type="submit" class="btn btn-cart">Add to cart</button>
+                    </form>
+                    <form action="{{ url_for('buy', item_id=item.id) }}" method="POST">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <button type="submit" class="btn btn-buy">Buy</button>
+                    </form>
+                </div>
+            </article>
+        </li>
+        {% endfor %}
+    </ul>
+    {% else %}
+    <p class="not-found">Not found</p>
+    {% endif %}
+</main>
+{% endblock %}
