@@ -62,7 +62,8 @@
     padding: 0 0.8rem 0.9rem;
 }
 
-.card-actions form {
+.card-actions form,
+.card-actions .btn-buy-link {
     flex: 1;
 }
 
@@ -75,6 +76,10 @@
     font-weight: 600;
     cursor: pointer;
     transition: background-color 0.2s, transform 0.1s;
+    text-align: center;
+    text-decoration: none;
+    display: inline-block;
+    box-sizing: border-box;
 }
 
 .btn:active {
@@ -124,10 +129,7 @@
                         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                         <button type="submit" class="btn btn-cart">Add to cart</button>
                     </form>
-                    <form action="{{ url_for('buy', item_id=item.id) }}" method="POST">
-                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-                        <button type="submit" class="btn btn-buy">Buy</button>
-                    </form>
+                    <a href="{{ url_for('buy', item_id=item.id) }}" class="btn btn-buy btn-buy-link">Buy</a>
                 </div>
             </article>
         </li>
