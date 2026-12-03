@@ -505,6 +505,11 @@ def _add_security_headers(response):
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     return response
 
+@app.errorhandler(500)
+def handle_500(e):
+    app.logger.exception("Unhandled 500 on %s", request.path)
+    return render_template("500.html", user=current_user), 500
 
+# ==================================================================================================================
 if __name__ == "__main__":
     app.run(debug=False)
