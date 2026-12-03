@@ -299,6 +299,48 @@ def add_to_cart(item_id):
     return redirect(request.referrer or url_for("search"))
 
 
+# -------------------- QUANTITY CONTROLS (new, no other route changed) --------------------
+@app.route("/cart/increase/<int:item_id>", methods=["POST"])
+@login_required
+def increase_qty(item_id):
+    item = db.session.execute(
+        db.select(Cart).where(Cart.id == item_id, Cart.user_id == current_user.id)
+    ).scalar()
+    if item:
+        item.qty = (item.qty or 1) + 1
+        db.session.commit()
+    return redirect(url_for("cart"))
+
+
+@app.route("/cart/decrease/<int:item_id>", methods=["POST"])
+@login_required
+def decrease_qty(item_id):
+    item = db.session.execute(
+        db.select(Cart).where(Cart.id == item_id, Cart.user_id == current_user.id)
+    ).scalar()
+    if item:
+        if (item.qty or 1) > 1:
+            item.qty -= 1
+        else:
+            db.session.delete(item)
+        db.session.commit()
+    return redirect(url_for("cart"))
+
+
+@app.route("/cart/remove/<int:item_id>", methods=["POST"])
+@login_required
+def remove_from_cart(item_id):
+    item = db.session.execute(
+        db.select(Cart).where(Cart.id == item_id, Cart.user_id == current_user.id)
+    ).scalar()
+    if item:
+        db.session.delete(item)
+        db.session.commit()
+    flash("Item removed from cart.")
+    return redirect(url_for("cart"))
+# ----------------------------------------------------------------------------------------
+
+
 # ---- BUY: GET instead of POST, so login redirect + browser nav work cleanly ----
 @app.route("/buy/<int:item_id>", methods=["GET", "POST"])
 @login_required
