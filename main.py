@@ -1,26 +1,36 @@
-import asyncio
 import os
 import time
+import base64
+import hmac
+import hashlib
+import json
+import asyncio
+from datetime import datetime, timezone, timedelta
+from decimal import Decimal, ROUND_HALF_UP
+
 from dotenv import load_dotenv
-from flask import Flask, render_template, redirect, url_for, request, flash, abort
+from flask import (
+    Flask, render_template, redirect, url_for,
+    request, flash, abort, jsonify,
+)
 from flask_bootstrap import Bootstrap5
-from flask_login import UserMixin, LoginManager, login_user, logout_user,current_user, login_required
+from flask_login import (
+    UserMixin, LoginManager, login_user, logout_user,
+    current_user, login_required,
+)
 from flask_sqlalchemy import SQLAlchemy
 from flask_wtf import FlaskForm
 from flask_wtf.csrf import CSRFProtect
-from sqlalchemy import Integer, String, Float, ForeignKey, DateTime, Boolean
+from sqlalchemy import (
+    Integer, String, Float, ForeignKey, DateTime, Boolean,
+    UniqueConstraint,
+)
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from werkzeug.security import generate_password_hash, check_password_hash
 from wtforms import StringField, SubmitField, PasswordField
 from wtforms.validators import DataRequired, Email, Length
 from safepay_python.safepay import Safepay
-from datetime import datetime, timezone
-import base64
-import hmac
-import hashlib
-import json
-from datetime import datetime
 
 load_dotenv()
 
@@ -33,7 +43,9 @@ def get_db_uri() -> str:
     return url.render_as_string(hide_password=False)
 
 
-app.config["SECRET_KEY"] = os.getenv("CSRF")
+_secret = os.getenv("CSRF")
+assert _secret, "CSRF env var must be set to a strong random value"
+app.config["SECRET_KEY"] = _secret
 app.config["WTF_CSRF_TIME_LIMIT"] = None
 app.config["SQLALCHEMY_DATABASE_URI"] = get_db_uri()
 app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
@@ -43,13 +55,18 @@ app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
     "pool_pre_ping": True,
     "pool_recycle": 300,
 }
+# Secure cookie flags (in production only; disable locally if using http://localhost)
+if os.getenv("FLASK_ENV") == "production":
+    app.config["SESSION_COOKIE_SECURE"] = True
+    app.config["SESSION_COOKIE_HTTPONLY"] = True
+    app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 
 csrf = CSRFProtect(app)
 Bootstrap5(app)
 
 # -------------------------------- PAYMENT GATEWAY --------------------------------
 safepay = Safepay({
-    "environment": "sandbox",                       # switch to "production" at launch
+    "environment": os.getenv("SAFEPAY_ENV", "sandbox"),  # "production" at launch
     "apiKey": os.getenv("API_KEY"),
     "v1Secret": os.getenv("SECRET_API_KEY"),
     "webhookSecret": os.getenv("WEBHOOK_SECRET"),
@@ -60,19 +77,21 @@ PKR_TO_PAISA = 100
 
 
 def to_gateway_amount(rupees: float) -> int:
-    return int(round(rupees * PKR_TO_PAISA))
+    """Convert Rupees to paisa using banker's-free rounding (half-up)."""
+    d = Decimal(str(rupees))
+    return int((d * PKR_TO_PAISA).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
 # -------------------------------- FORMS --------------------------------
 class RegisterForm(FlaskForm):
     name = StringField("Name", validators=[DataRequired()])
     email = StringField("Email", validators=[DataRequired(), Email()])
-    password = PasswordField("Password", validators=[DataRequired(), Length(8)])
+    password = PasswordField("Password", validators=[DataRequired(), Length(min=8, max=128)])
     submit = SubmitField("Sign Me Up!")
 
 
 class LoginForm(FlaskForm):
-    email = StringField("Email", validators=[DataRequired()])
+    email = StringField("Email", validators=[DataRequired(), Email()])
     password = PasswordField("Password", validators=[DataRequired()])
     submit = SubmitField("Login!")
 
@@ -104,10 +123,12 @@ class Product(db.Model):
 
 class Cart(db.Model):
     __tablename__ = "cart_items"
+    __table_args__ = (UniqueConstraint("user_id", "product_id", name="uq_cart_user_product"),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     name: Mapped[str] = mapped_column(String(250), nullable=False)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
     product_id: Mapped[int] = mapped_column(ForeignKey("products.id"), nullable=False)
+    qty: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     product: Mapped["Product"] = relationship("Product")
 
 
@@ -117,14 +138,12 @@ class Order(db.Model):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
 
-    # Items snapshot: JSON string of [{name, price, qty}] so cart changes later
-    # don't mutate what the order says.
+    # Items snapshot: JSON string of [{name, price, product_id, qty}]
     items_json: Mapped[str] = mapped_column(String(4000), nullable=False)
 
     amount_rupees: Mapped[float] = mapped_column(Float, nullable=False)
     currency: Mapped[str] = mapped_column(String(3), nullable=False, default="PKR")
 
-    # Safepay identifiers
     tracker_token: Mapped[str] = mapped_column(String(200), nullable=True)
     order_ref: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
 
@@ -132,12 +151,14 @@ class Order(db.Model):
     # pending | paid | failed | cancelled
 
     paid: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
     paid_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
 
 
-with app.app_context():
-    db.create_all()
+# NOTE: use Flask-Migrate / Alembic in production. create_all() is dev-only.
+if os.getenv("FLASK_ENV") != "production":
+    with app.app_context():
+        db.create_all()
 
 # -------------------------------- LOGIN MANAGER --------------------------------
 login_manager = LoginManager()
@@ -158,11 +179,57 @@ def get_cart_items():
 
 
 def serialize_items(items):
-    import json
     return json.dumps([
-        {"name": i.name, "price": i.product.price, "product_id": i.product_id}
+        {
+            "name": i.name,
+            "price": i.product.price,
+            "product_id": i.product_id,
+            "qty": i.qty or 1,
+        }
         for i in items
     ])
+
+
+def _find_order(order_ref: str, tracker: str | None = None):
+    order = None
+    if order_ref:
+        order = db.session.execute(
+            db.select(Order).where(Order.order_ref == order_ref)
+        ).scalar()
+    if order is None and tracker:
+        order = db.session.execute(
+            db.select(Order).where(Order.tracker_token == tracker)
+        ).scalar()
+    return order
+
+
+def _extract_order_ref_from_request() -> str | None:
+    """Safepay sends orderId (camelCase) or order_id (snake). Accept both."""
+    return (
+        request.values.get("order_id")
+        or request.values.get("orderId")
+        or request.values.get("order_ref")
+        or request.args.get("order_ref")
+    )
+
+
+def _clear_cart_for_order(order: Order):
+    """Clear only the product rows that belong to THIS order, not the user's whole cart."""
+    try:
+        items = json.loads(order.items_json or "[]")
+    except json.JSONDecodeError:
+        items = []
+    product_ids = [it.get("product_id") for it in items if it.get("product_id")]
+    if product_ids:
+        db.session.execute(
+            db.delete(Cart).where(
+                Cart.user_id == order.user_id,
+                Cart.product_id.in_(product_ids),
+            )
+        )
+    else:
+        # Fallback: clear the whole user cart (old orders without product_ids)
+        db.session.execute(db.delete(Cart).where(Cart.user_id == order.user_id))
 
 
 # -------------------------------- ROUTES --------------------------------
@@ -226,31 +293,59 @@ def search():
     )
 
 
+@app.route("/cart")
+@login_required
+def cart():
+    items = get_cart_items()
+    total = sum((item.product.price * (item.qty or 1)) for item in items)
+    return render_template("cart.html", user=current_user, items=items, total=total)
+
+
 @app.route("/cart/add/<int:item_id>", methods=["POST"])
 @login_required
 def add_to_cart(item_id):
     product = db.get_or_404(Product, item_id)
-    db.session.add(Cart(name=product.title, user_id=current_user.id, product_id=product.id))
+    existing = db.session.execute(
+        db.select(Cart).where(
+            Cart.user_id == current_user.id,
+            Cart.product_id == product.id,
+        )
+    ).scalar()
+    if existing:
+        existing.qty = (existing.qty or 1) + 1
+        flash(f"{product.title} quantity increased ✓")
+    else:
+        db.session.add(Cart(name=product.title, user_id=current_user.id,
+                            product_id=product.id, qty=1))
+        flash(f"{product.title} added to cart ✓")
     db.session.commit()
-    flash(f"{product.title} added to cart ✓")
     return redirect(request.referrer or url_for("search"))
 
 
 @app.route("/buy/<int:item_id>", methods=["POST"])
 @login_required
 def buy(item_id):
-    # TODO: add item, skip cart, go straight to /checkout
-    return redirect(request.referrer or url_for("search"))
+    """Add item to cart (if not already) then go straight to checkout."""
+    product = db.get_or_404(Product, item_id)
+    existing = db.session.execute(
+        db.select(Cart).where(
+            Cart.user_id == current_user.id,
+            Cart.product_id == product.id,
+        )
+    ).scalar()
+    if not existing:
+        db.session.add(Cart(name=product.title, user_id=current_user.id,
+                            product_id=product.id, qty=1))
+        db.session.commit()
+    return redirect(url_for("checkout"))
 
 
 @app.route("/checkout")
 @login_required
 def checkout():
     items = get_cart_items()
-    total = sum(item.product.price for item in items)
-    return render_template(
-        "checkout.html", items=items, total=total, user=current_user
-    )
+    total = sum((item.product.price * (item.qty or 1)) for item in items)
+    return render_template("checkout.html", items=items, total=total, user=current_user)
 
 
 # ---------------------------------- PAYMENT ROUTES --------------------------------------
@@ -271,8 +366,9 @@ def pay():
         flash("Your cart is empty.")
         return redirect(url_for("checkout"))
 
-    total_rupees = sum(item.product.price for item in items)
-    order_ref = f"ORDER-{current_user.id}-{int(time.time())}"
+    total_rupees = sum((item.product.price * (item.qty or 1)) for item in items)
+    # Collision-safe, unpredictable reference
+    order_ref = f"ORDER-{current_user.id}-{secrets.token_hex(8)}"
 
     order = Order(
         user_id=current_user.id,
@@ -305,8 +401,8 @@ def pay():
     try:
         checkout_url = safepay.get_checkout_url({
             "beacon": token,
-            "cancelUrl": f"{base_url}{url_for('payment_cancel', order_ref=order_ref)}",
-            "redirectUrl": f"{base_url}{url_for('payment_success', order_ref=order_ref)}",
+            "cancelUrl": f"{base_url}{url_for('payment_cancel')}?order_ref={order_ref}",
+            "redirectUrl": f"{base_url}{url_for('payment_success')}?order_ref={order_ref}",
             "orderId": order_ref,
             "source": "custom",
             "webhooks": True,
@@ -324,71 +420,66 @@ def pay():
 @app.route("/payment/success", methods=["GET", "POST"])
 @csrf.exempt
 def payment_success():
-    # 1. Read all parameters Safepay POSTs back
+    """
+    Safepay redirect handler. Does NOT mark orders paid — the webhook is the
+    single source of truth. This route only shows a "pending" message, and
+    optionally marks the order as 'paid' if the signature verifies AND the
+    order is not already paid (belt-and-braces; webhook will confirm).
+    """
     tracker = request.values.get("tracker")
     sig = request.values.get("sig")
-    order_ref = request.values.get("order_id") or request.args.get("order_ref")
+    order_ref = _extract_order_ref_from_request()
 
     app.logger.info(
         "payment_success hit: order_ref=%s tracker=%s sig_present=%s form=%s",
         order_ref, tracker, bool(sig), dict(request.form),
     )
 
-    # 2. Locate the order: order_ref first, then tracker
-    order = None
-    if order_ref:
-        order = db.session.execute(
-            db.select(Order).where(Order.order_ref == order_ref)
-        ).scalar()
-    if order is None and tracker:
-        order = db.session.execute(
-            db.select(Order).where(Order.tracker_token == tracker)
-        ).scalar()
-
+    order = _find_order(order_ref, tracker)
     if order is None:
-        app.logger.warning("payment_success: order not found for ref=%s tracker=%s", order_ref, tracker)
+        app.logger.warning("payment_success: order not found ref=%s tracker=%s",
+                           order_ref, tracker)
         flash("Order not found.")
         return redirect(url_for("home"))
 
-    # 3. Verify signature (Safepay redirect POST includes sig + tracker)
+    # Ownership check: logged-in user must match, OR it must be a guest callback
+    # validated by signature (we still verify signature below).
+    if current_user.is_authenticated and order.user_id != current_user.id:
+        app.logger.warning("payment_success: user mismatch on order %s", order.order_ref)
+        abort(403)
+
+    # Verify signature if present
     is_valid = False
     if sig and tracker:
         try:
-            is_valid = safepay.is_signature_valid({
-                "sig": sig,
-                "tracker": tracker,
-            })
+            is_valid = safepay.is_signature_valid({"sig": sig, "tracker": tracker})
         except Exception:
             app.logger.exception("Safepay signature verification raised")
 
-    # 4. Valid signature → mark as paid and clear cart
+    # If verified and not yet paid, mark paid (webhook will be idempotent)
     if is_valid and not order.paid:
         order.paid = True
         order.status = "paid"
-        order.paid_at = datetime.utcnow()
-        db.session.execute(
-            db.delete(Cart).where(Cart.user_id == order.user_id)
-        )
+        order.paid_at = datetime.now(timezone.utc)
+        _clear_cart_for_order(order)
         db.session.commit()
-        app.logger.info("Order %s marked as paid via redirect", order.order_ref)
+        app.logger.info("Order %s marked paid via redirect", order.order_ref)
         flash("Payment received. Thank you for your order!")
         return redirect(url_for("home"))
 
-    # 5. Invalid or missing signature → rely on webhook for final confirmation
     app.logger.info(
         "payment_success: deferring order_ref=%s to webhook (sig_valid=%s)",
         order.order_ref, is_valid,
     )
     flash("Payment submitted. Your order will be confirmed once Safepay notifies us.")
     return redirect(url_for("home"))
-    
+
+
 @app.route("/payment/cancel", methods=["GET", "POST"])
 @csrf.exempt
 @login_required
 def payment_cancel():
-    order_ref = request.values.get("order_ref") \
-                or request.values.get("orderId") \
-                or request.values.get("order_id")
+    order_ref = _extract_order_ref_from_request()
     if order_ref:
         order = db.session.execute(
             db.select(Order).where(
@@ -402,10 +493,11 @@ def payment_cancel():
     flash("Payment cancelled.")
     return redirect(url_for("checkout"))
 
+
 @app.route("/webhook", methods=["POST"])
 @csrf.exempt
 def webhook():
-    # 1. Must get raw body before any JSON parsing
+    # 1. Raw body must be read before any JSON parsing
     raw_body = request.get_data()
     signature = request.headers.get("x-sfpy-signature", "")
     timestamp = request.headers.get("x-sfpy-timestamp", "")
@@ -415,18 +507,18 @@ def webhook():
         bool(signature), timestamp, len(raw_body),
     )
 
-    # 2. Validate timestamp to prevent replay attacks (±5 minutes)
+    # 2. Timestamp replay window: allow up to 24h for Safepay retries
     try:
         ts = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
         now = datetime.now(timezone.utc)
-        if abs((now - ts).total_seconds()) > 300:
+        if abs((now - ts).total_seconds()) > 24 * 3600:
             app.logger.warning("Webhook timestamp too old: %s", timestamp)
             return {"status": "stale timestamp"}, 400
     except (ValueError, TypeError):
         app.logger.warning("Invalid timestamp header: %s", timestamp)
         return {"status": "invalid timestamp"}, 400
 
-    # 3. Verify signature: secret is Base64, signed message = timestamp + '.' + raw body
+    # 3. Signature verification: secret is Base64, signed message = timestamp + '.' + raw body
     try:
         secret = base64.b64decode(os.environ["WEBHOOK_SECRET"])
         mac = hmac.new(secret, digestmod=hashlib.sha256)
@@ -440,59 +532,63 @@ def webhook():
 
     if not hmac.compare_digest(expected, signature):
         app.logger.warning(
-            "Webhook signature mismatch. expected=%s got=%s",
-            expected, signature,
+            "Webhook signature mismatch. expected=%s got=%s", expected, signature,
         )
         return {"status": "invalid signature"}, 400
 
-    # 4. Signature valid, now parse JSON
+    # 4. Signature valid → parse JSON
     data = request.get_json(silent=True) or {}
     app.logger.info("Safepay webhook verified: %s", data)
 
-    # 5. Safepay webhook structure: {"notification": {"tracker": "...", "state": "PAID", ...}}
     notification = data.get("notification") or {}
-    tracker = (
-        notification.get("tracker")
-        or data.get("tracker")
-    )
+    tracker = notification.get("tracker") or data.get("tracker")
     state = (notification.get("state") or data.get("state") or "").lower()
 
     if not tracker:
         app.logger.warning("Webhook missing tracker: %s", data)
-        return {"status": "no tracker"}, 200
+        return {"status": "no tracker"}, 400
 
-    # 6. Match order by tracker_token (this is the identifier Safepay reliably sends back)
     order = db.session.execute(
         db.select(Order).where(Order.tracker_token == tracker)
     ).scalar()
-
     if not order:
         app.logger.warning("Webhook unknown tracker: %s", tracker)
-        return {"status": "unknown order"}, 200
+        return {"status": "unknown order"}, 200  # 200 so Safepay stops retrying
 
-    # 7. Idempotency: already paid, do nothing
-    if order.paid:
+    # 5. Idempotency
+    if order.paid and state in ("paid", "succeeded", "completed", "authorized"):
         return {"status": "already paid"}, 200
 
-    # 8. Update status based on state
+    # 6. State transitions
     if state in ("paid", "succeeded", "completed", "authorized"):
         order.paid = True
         order.status = "paid"
-        order.paid_at = datetime.utcnow()
-        db.session.execute(
-            db.delete(Cart).where(Cart.user_id == order.user_id)
-        )
+        order.paid_at = datetime.now(timezone.utc)
+        _clear_cart_for_order(order)
         db.session.commit()
-        app.logger.info("Order %s marked as paid via webhook, cart cleared", order.order_ref)
-    elif state in ("failed", "declined", "cancelled", "canceled"):
-        order.status = "failed" if "fail" in state or "decline" in state else "cancelled"
+        app.logger.info("Order %s marked paid via webhook, cart cleared", order.order_ref)
+    elif state in ("failed", "declined"):
+        order.status = "failed"
         db.session.commit()
-        app.logger.info("Order %s marked as %s", order.order_ref, order.status)
+        app.logger.info("Order %s marked failed", order.order_ref)
+    elif state in ("cancelled", "canceled"):
+        order.status = "cancelled"
+        db.session.commit()
+        app.logger.info("Order %s marked cancelled", order.order_ref)
     else:
         app.logger.warning("Unknown webhook state '%s' for order %s", state, order.order_ref)
 
     return {"status": "received"}, 200
-    
-#----------------------------------------------------------------------------------
+
+
+# -------------------------------- SECURITY HEADERS --------------------------------
+@app.after_request
+def _add_security_headers(response):
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    return response
+
+
 if __name__ == "__main__":
     app.run(debug=False)
