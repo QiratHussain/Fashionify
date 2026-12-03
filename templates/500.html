@@ -1,0 +1,8 @@
+{% extends "base.html" %}
+{% block content %}
+<main style="max-width:700px;margin:3rem auto;padding:0 5%;text-align:center;">
+    <h1 style="color:#b565a7;font-size:2rem;margin-bottom:1rem;">Something went wrong</h1>
+    <p style="color:#666;">We hit an unexpected error. Please try again or go home.</p>
+    <p style="margin-top:1.5rem;"><a href="{{ url_for('home') }}" style="color:#9370db;">Go home</a></p>
+</main>
+{% endblock %}
