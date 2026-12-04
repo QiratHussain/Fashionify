@@ -11,7 +11,7 @@ from urllib.parse import urljoin, urlparse
 
 from dotenv import load_dotenv
 from flask import (
-    Flask, abort, flash, redirect, render_template, request, url_for,
+    Flask, Response, abort, flash, redirect, render_template, request, url_for,
 )
 from flask_bootstrap import Bootstrap5
 from flask_login import (
@@ -21,18 +21,19 @@ from flask_login import (
 from flask_sqlalchemy import SQLAlchemy
 from flask_wtf import FlaskForm
 from flask_wtf.csrf import CSRFError, CSRFProtect
+from flask_wtf.file import FileAllowed, FileField, FileRequired
 from safepay_python.safepay import Safepay
 from sqlalchemy import (
-    Boolean, DateTime, ForeignKey, Integer, Numeric, String,
-    UniqueConstraint,
+    Boolean, DateTime, ForeignKey, Integer, LargeBinary, Numeric, String,
+    UniqueConstraint, inspect, text,
 )
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
-from wtforms import PasswordField, StringField, SubmitField
-from wtforms.validators import DataRequired, Email, Length, Regexp
+from wtforms import DecimalField, PasswordField, StringField, SubmitField
+from wtforms.validators import DataRequired, Email, InputRequired, Length, NumberRange, Regexp
 
 load_dotenv()
 
@@ -48,6 +49,11 @@ APP_ENV = (os.getenv("APP_ENV") or os.getenv("FLASK_ENV") or "development").lowe
 IS_PROD = APP_ENV == "production" or bool(os.getenv("VERCEL"))
 
 MAX_QTY_PER_ITEM = 20
+# Uploaded product photos. The request limit sits above the image limit to leave room for
+# multipart overhead, and below Vercel's 4.5 MB request body cap.
+MAX_IMAGE_BYTES = 3 * 1024 * 1024
+MAX_REQUEST_BYTES = 4 * 1024 * 1024
+ALLOWED_IMAGE_EXTENSIONS = ["jpg", "jpeg", "png", "gif", "webp"]
 WEBHOOK_TOLERANCE = timedelta(seconds=int(os.getenv("WEBHOOK_TOLERANCE_SECONDS", "900")))
 PAID_STATES = {"paid", "succeeded", "completed", "authorized"}
 FAILED_STATES = {"failed", "declined"}
@@ -76,7 +82,7 @@ app.config.update(
     SECRET_KEY=_secret,
     WTF_CSRF_TIME_LIMIT=None,
     SQLALCHEMY_DATABASE_URI=DB_URI,
-    MAX_CONTENT_LENGTH=1 * 1024 * 1024,
+    MAX_CONTENT_LENGTH=MAX_REQUEST_BYTES,
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=IS_PROD,
@@ -182,6 +188,27 @@ class ShippingForm(FlaskForm):
     submit = SubmitField("Continue to payment")
 
 
+class SellForm(FlaskForm):
+    image = FileField(
+        "Product image",
+        validators=[
+            FileRequired(message="Please choose an image."),
+            FileAllowed(ALLOWED_IMAGE_EXTENSIONS, "Only JPG, PNG, GIF or WebP images are allowed."),
+        ],
+    )
+    title = StringField("Product name", validators=[DataRequired(), Length(max=50)])
+    price = DecimalField(
+        "Price (Rs)",
+        places=2,
+        validators=[
+            InputRequired(),
+            NumberRange(min=Decimal("0.01"), max=Decimal("99999999.99"),
+                        message="Enter a price between 0.01 and 99,999,999.99."),
+        ],
+    )
+    submit = SubmitField("Add product")
+
+
 # ------------------------------------------------------------------------------
 # DATABASE
 # ------------------------------------------------------------------------------
@@ -206,6 +233,8 @@ class User(UserMixin, db.Model):
     email: Mapped[str] = mapped_column(String(250), unique=True, nullable=False)
     password: Mapped[str] = mapped_column(String(250), nullable=False)
 
+    products: Mapped[list["Product"]] = relationship("Product", back_populates="seller")
+
 
 class Product(db.Model):
     __tablename__ = "products"
@@ -214,6 +243,21 @@ class Product(db.Model):
     title: Mapped[str] = mapped_column(String(50), nullable=False)
     img_url: Mapped[str] = mapped_column(String(500), nullable=False)
     price: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
+    # Nullable: products that existed before sellers were tracked have no owner.
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
+
+    seller: Mapped["User | None"] = relationship("User", back_populates="products")
+
+
+class ProductImage(db.Model):
+    """Uploaded product photos live in the database because Vercel's filesystem is read-only.
+    `Product.img_url` points at the /product-image/<id> route that serves them."""
+    __tablename__ = "product_images"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    content_type: Mapped[str] = mapped_column(String(50), nullable=False)
+    data: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
 class Cart(db.Model):
@@ -276,9 +320,21 @@ class OrderItem(db.Model):
 # Creates any MISSING tables on startup. It never drops tables or touches existing data,
 # so after deleting tables in Neon the app recreates them on the next start.
 # (It does not alter existing tables: if you change a model later, use a migration tool.)
+def _ensure_product_owner_column() -> None:
+    """create_all() never alters existing tables, so a products table created before owners
+    were tracked needs the user_id column added once. Safe to run on every start."""
+    insp = inspect(db.engine)
+    if "products" in insp.get_table_names():
+        columns = {c["name"] for c in insp.get_columns("products")}
+        if "user_id" not in columns:
+            db.session.execute(text("ALTER TABLE products ADD COLUMN user_id INTEGER REFERENCES users(id)"))
+            db.session.commit()
+
+
 with app.app_context():
     try:
         db.create_all()
+        _ensure_product_owner_column()
     except Exception:
         app.logger.exception("db.create_all() failed; check DATABASE_URL and database access")
 
@@ -327,6 +383,19 @@ def _redirect_back(default_endpoint: str):
     if ref and urlparse(ref).netloc == urlparse(request.host_url).netloc:
         return redirect(ref)
     return redirect(url_for(default_endpoint))
+
+
+def _detect_image_type(data: bytes) -> str | None:
+    """Identify an image by its first bytes, so a renamed file can't pass as a picture."""
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
 
 
 def _like_escape(text: str) -> str:
@@ -480,6 +549,52 @@ def search():
     return render_template(
         "product.html", user=current_user, product_name=searched_item, items=products_list
     )
+
+
+# ------------------------------------------------------------------------------
+# ROUTES: SELLING
+# ------------------------------------------------------------------------------
+
+@app.route("/sell", methods=["GET", "POST"])
+@login_required
+def sell():
+    form = SellForm()
+    if form.validate_on_submit():
+        data = form.image.data.read(MAX_IMAGE_BYTES + 1)
+        content_type = _detect_image_type(data)
+
+        if len(data) > MAX_IMAGE_BYTES:
+            form.image.errors.append(f"Image must be under {MAX_IMAGE_BYTES // (1024 * 1024)} MB.")
+        elif content_type is None:
+            form.image.errors.append("That file is not a valid JPG, PNG, GIF or WebP image.")
+        else:
+            try:
+                image = ProductImage(content_type=content_type, data=data)
+                db.session.add(image)
+                db.session.flush()  # assigns image.id so the URL can be built
+                db.session.add(Product(
+                    user_id=current_user.id,
+                    title=form.title.data.strip(),
+                    img_url=url_for("product_image", image_id=image.id),
+                    price=money(form.price.data),
+                ))
+                db.session.commit()
+            except Exception:
+                db.session.rollback()
+                app.logger.exception("Could not save product for user %s", current_user.id)
+                flash("Could not add your product. Please try again.")
+            else:
+                flash("Product added ✓")
+                return redirect(url_for("home"))
+    return render_template("sell.html", user=current_user, form=form)
+
+
+@app.route("/product-image/<int:image_id>")
+def product_image(image_id):
+    image = db.get_or_404(ProductImage, image_id)
+    response = Response(image.data, mimetype=image.content_type)
+    response.headers["Cache-Control"] = "public, max-age=86400"
+    return response
 
 
 # ------------------------------------------------------------------------------
@@ -786,6 +901,12 @@ def _add_security_headers(response):
     if IS_PROD:
         response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     return response
+
+
+@app.errorhandler(413)
+def handle_too_large(e):
+    flash(f"That upload is too large. Images must be under {MAX_IMAGE_BYTES // (1024 * 1024)} MB.")
+    return redirect(url_for("sell"))
 
 
 @app.errorhandler(500)
