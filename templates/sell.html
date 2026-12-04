@@ -1,0 +1,145 @@
+{% extends "base.html" %}
+
+{% block title %}Sell a product | Fashionify{% endblock %}
+
+{% block style %}
+.sell-card {
+    max-width: 480px;
+    margin: 2.5rem auto;
+    padding: 2rem;
+    background: var(--bg-white);
+    border: 1px solid var(--baby-pink);
+    border-radius: 12px;
+    box-shadow: 0 6px 16px rgba(147, 112, 219, 0.15);
+}
+
+.sell-card h2 {
+    text-align: center;
+    color: #b565a7;
+    margin-bottom: 1.5rem;
+}
+
+.sell-field {
+    margin-bottom: 1.2rem;
+}
+
+.sell-field label {
+    display: block;
+    font-weight: 600;
+    margin-bottom: 0.4rem;
+}
+
+.sell-field input[type="text"],
+.sell-field input[type="number"],
+.sell-field input[type="file"] {
+    width: 100%;
+    padding: 0.7rem 0.9rem;
+    font-size: 1rem;
+    border: 2px solid #ccc;
+    border-radius: 8px;
+    outline: none;
+    background: var(--bg-white);
+}
+
+.sell-field input:focus {
+    border-color: #b565a7;
+}
+
+.sell-error {
+    color: #c0392b;
+    font-size: 0.9rem;
+    margin-top: 0.3rem;
+}
+
+.sell-hint {
+    color: var(--text-muted);
+    font-size: 0.85rem;
+    margin-top: 0.3rem;
+}
+
+.sell-preview {
+    display: none;
+    width: 100%;
+    max-height: 240px;
+    object-fit: cover;
+    margin-top: 0.8rem;
+    border-radius: 8px;
+    background-color: var(--soft-purple-bg);
+}
+
+.sell-submit {
+    width: 100%;
+    padding: 0.8rem;
+    border: none;
+    border-radius: 8px;
+    font-size: 1rem;
+    font-weight: 600;
+    color: var(--text-dark);
+    background-color: var(--light-purple);
+    cursor: pointer;
+    transition: background-color 0.2s, transform 0.1s;
+}
+
+.sell-submit:hover {
+    background-color: #c88cf5;
+}
+
+.sell-submit:active {
+    transform: scale(0.98);
+}
+{% endblock %}
+
+{% block content %}
+<main>
+    <div class="sell-card">
+        <h2>Sell a product</h2>
+
+        <form method="POST" enctype="multipart/form-data" novalidate>
+            {{ form.hidden_tag() }}
+
+            <div class="sell-field">
+                {{ form.image.label }}
+                {{ form.image(accept="image/jpeg,image/png,image/gif,image/webp") }}
+                <p class="sell-hint">JPG, PNG, GIF or WebP, up to 3 MB.</p>
+                <img id="image-preview" class="sell-preview" alt="Preview of your product image">
+                {% for error in form.image.errors %}
+                <p class="sell-error">{{ error }}</p>
+                {% endfor %}
+            </div>
+
+            <div class="sell-field">
+                {{ form.title.label }}
+                {{ form.title(maxlength=50, placeholder="e.g. White sneakers") }}
+                {% for error in form.title.errors %}
+                <p class="sell-error">{{ error }}</p>
+                {% endfor %}
+            </div>
+
+            <div class="sell-field">
+                {{ form.price.label }}
+                {{ form.price(min="0.01", step="0.01", placeholder="e.g. 2500") }}
+                {% for error in form.price.errors %}
+                <p class="sell-error">{{ error }}</p>
+                {% endfor %}
+            </div>
+
+            {{ form.submit(class="sell-submit") }}
+        </form>
+    </div>
+</main>
+
+<script>
+    // Show a preview of the chosen image before uploading.
+    (function () {
+        var input = document.getElementById("image");
+        var preview = document.getElementById("image-preview");
+        if (!input || !preview) return;
+        input.addEventListener("change", function () {
+            var file = input.files && input.files[0];
+            if (!file) { preview.style.display = "none"; return; }
+            preview.src = URL.createObjectURL(file);
+            preview.style.display = "block";
+        });
+    })();
+</script>
+{% endblock %}
