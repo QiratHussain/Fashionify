@@ -80,7 +80,30 @@
             background-color: #c88cf5;
         }
 
-        /* Main Content Area */
+        .sell-link {
+            background-color: var(--baby-pink);
+            color: var(--text-dark);
+        }
+
+        .sell-link:hover {
+            background-color: #eba3a3;
+        }
+
+        /* Main Content Area
+           .page-content wraps every page's content so it always grows to fill the space
+           between header and footer (even pages with no <main>), and keeps room above the footer. */
+        .page-content {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            min-height: 60vh;
+            padding-bottom: 3rem;
+        }
+
+        .page-content > * {
+            flex-shrink: 0;
+        }
+
         main {
             flex: 1;
         }
@@ -137,8 +160,8 @@
             background: linear-gradient(90deg, var(--soft-purple-bg), var(--soft-pink-bg));
             border-top: 2px solid var(--light-purple);
             text-align: center;
-            padding: 1.2rem;
-            font-size: 0.9rem;
+            padding: 2.2rem 5%;
+            font-size: 0.95rem;
             color: var(--text-muted);
         }
 
@@ -218,6 +241,7 @@
         <nav>
             <ul>
                 {% if user.is_authenticated %}
+                <li><a href="{{ url_for('sell') }}" class="sell-link">Sell</a></li>
                 <li><a href="{{ url_for('logout') }}">Logout</a></li>
                 <li><a href="{{ url_for('cart') }}" class="cart-link">My Cart</a></li>
                 {% else %}
@@ -240,8 +264,10 @@
         {% endwith %}
     </section>
 
-    {% block content %}
-    {% endblock %}
+    <div class="page-content">
+        {% block content %}
+        {% endblock %}
+    </div>
 
     <!-- Footer -->
     <footer>
