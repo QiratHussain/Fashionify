@@ -1,0 +1,53 @@
+{% from 'bootstrap5/form.html' import render_form %}
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Shipping details | Fashionify</title>
+  {{ bootstrap.load_css() }}
+</head>
+<body class="bg-light">
+  <main class="container py-5" style="max-width: 860px;">
+    <a href="{{ url_for('checkout') }}" class="text-decoration-none">&larr; Back to checkout</a>
+    <h1 class="h3 mt-3 mb-4">Where should we deliver your order?</h1>
+
+    {% with messages = get_flashed_messages() %}
+      {% for message in messages %}
+        <div class="alert alert-info" role="alert">{{ message }}</div>
+      {% endfor %}
+    {% endwith %}
+
+    <div class="row g-4">
+      <div class="col-md-7">
+        <div class="card shadow-sm">
+          <div class="card-body">
+            {{ render_form(form, action=url_for('pay'), method='post') }}
+          </div>
+        </div>
+      </div>
+
+      <div class="col-md-5">
+        <div class="card shadow-sm">
+          <div class="card-body">
+            <h2 class="h5 mb-3">Order summary</h2>
+            <ul class="list-unstyled mb-3">
+              {% for item in items %}
+                <li class="d-flex justify-content-between py-1">
+                  <span>{{ item.product.title }} &times; {{ item.qty }}</span>
+                  <span>Rs. {{ "{:,.2f}".format(item.product.price * item.qty) }}</span>
+                </li>
+              {% endfor %}
+            </ul>
+            <div class="d-flex justify-content-between fw-semibold border-top pt-3">
+              <span>Total</span>
+              <span>Rs. {{ "{:,.2f}".format(total) }}</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+  {{ bootstrap.load_js() }}
+</body>
+</html>
