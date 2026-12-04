@@ -1,5 +1,6 @@
 """Fashionify: a Flask e-commerce app with Safepay payments."""
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -22,6 +23,7 @@ from flask_sqlalchemy import SQLAlchemy
 from flask_wtf import FlaskForm
 from flask_wtf.csrf import CSRFError, CSRFProtect
 from flask_wtf.file import FileAllowed, FileField, FileRequired
+from safepay_python.resources.payments import Payments
 from safepay_python.safepay import Safepay
 from sqlalchemy import (
     Boolean, DateTime, ForeignKey, Integer, LargeBinary, Numeric, String,
@@ -149,6 +151,16 @@ safepay = Safepay({
     "v1Secret": os.getenv("SECRET_API_KEY"),
     "webhookSecret": os.getenv("WEBHOOK_SECRET"),
 })
+
+
+def create_safepay_payment(details: dict) -> dict:
+    """Start a Safepay payment and return its response.
+
+    The SDK's own safepay.set_payment_details() calls asyncio.get_event_loop(), which raises
+    "There is no current event loop" on Python 3.14+. This runs the same SDK call on a fresh
+    event loop instead, which works on every Python version.
+    """
+    return asyncio.run(Payments(safepay.config).create_payment(details))
 
 
 def base_url() -> str:
@@ -746,7 +758,7 @@ def pay():
     db.session.commit()
 
     try:
-        payment_response = safepay.set_payment_details({
+        payment_response = create_safepay_payment({
             "amount": to_gateway_amount(total),
             "currency": "PKR",
         })
