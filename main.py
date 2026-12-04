@@ -1,65 +1,102 @@
-import os
-import time
+"""Fashionify: a Flask e-commerce app with Safepay payments."""
+
 import base64
-import hmac
 import hashlib
-import json
-import asyncio
+import hmac
+import os
 import secrets
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
+from urllib.parse import urljoin, urlparse
 
 from dotenv import load_dotenv
 from flask import (
-    Flask, render_template, redirect, url_for,
-    request, flash, abort, jsonify,
+    Flask, abort, flash, redirect, render_template, request, url_for,
 )
 from flask_bootstrap import Bootstrap5
 from flask_login import (
-    UserMixin, LoginManager, login_user, logout_user,
-    current_user, login_required,
+    LoginManager, UserMixin, current_user, login_required,
+    login_user, logout_user,
 )
 from flask_sqlalchemy import SQLAlchemy
 from flask_wtf import FlaskForm
-from flask_wtf.csrf import CSRFProtect, CSRFError
+from flask_wtf.csrf import CSRFError, CSRFProtect
+from safepay_python.safepay import Safepay
 from sqlalchemy import (
-    Integer, String, Float, ForeignKey, DateTime, Boolean,
+    Boolean, DateTime, ForeignKey, Integer, Numeric, String,
     UniqueConstraint,
 )
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
-from werkzeug.security import generate_password_hash, check_password_hash
-from wtforms import StringField, SubmitField, PasswordField
-from wtforms.validators import DataRequired, Email, Length
-from safepay_python.safepay import Safepay
+from werkzeug.middleware.proxy_fix import ProxyFix
+from werkzeug.security import check_password_hash, generate_password_hash
+from wtforms import PasswordField, StringField, SubmitField
+from wtforms.validators import DataRequired, Email, Length, Regexp
 
 load_dotenv()
 
 app = Flask(__name__)
 
-# -------------------------------- CONFIG --------------------------------
+# ------------------------------------------------------------------------------
+# CONFIG
+# ------------------------------------------------------------------------------
+
+APP_ENV = (os.getenv("APP_ENV") or os.getenv("FLASK_ENV") or "development").lower()
+# Vercel always sets VERCEL, so production hardening cannot be skipped by a
+# forgotten environment variable.
+IS_PROD = APP_ENV == "production" or bool(os.getenv("VERCEL"))
+
+MAX_QTY_PER_ITEM = 20
+WEBHOOK_TOLERANCE = timedelta(seconds=int(os.getenv("WEBHOOK_TOLERANCE_SECONDS", "900")))
+PAID_STATES = {"paid", "succeeded", "completed", "authorized"}
+FAILED_STATES = {"failed", "declined"}
+CANCELLED_STATES = {"cancelled", "canceled"}
+
+_secret = os.getenv("SECRET_KEY") or os.getenv("CSRF")  # "CSRF" kept for backwards compatibility
+if not _secret:
+    raise RuntimeError("SECRET_KEY (or legacy CSRF) env var must be set to a long random value")
+
+
 def get_db_uri() -> str:
-    url = make_url(os.environ["DATABASE_URL"])
-    url = url.set(drivername="postgresql+pg8000", query={})
+    raw = os.getenv("DATABASE_URL")
+    if not raw:
+        if IS_PROD:
+            raise RuntimeError("DATABASE_URL must be set in production")
+        return "sqlite:///fashionify.db"  # local development fallback (stored in instance/)
+    url = make_url(raw)
+    if url.get_backend_name() in ("postgresql", "postgres"):
+        url = url.set(drivername="postgresql+pg8000", query={})
     return url.render_as_string(hide_password=False)
 
 
-_secret = os.getenv("CSRF")
-assert _secret, "CSRF env var must be set to a strong random value"
-app.config["SECRET_KEY"] = _secret
-app.config["WTF_CSRF_TIME_LIMIT"] = None
-app.config["SQLALCHEMY_DATABASE_URI"] = get_db_uri()
-app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
-    "connect_args": {"ssl_context": True, "timeout": 30},
-    "pool_size": 3,
-    "max_overflow": 2,
-    "pool_pre_ping": True,
-    "pool_recycle": 300,
-}
-if os.getenv("FLASK_ENV") == "production":
-    app.config["SESSION_COOKIE_SECURE"] = True
-    app.config["SESSION_COOKIE_HTTPONLY"] = True
-    app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+DB_URI = get_db_uri()
+
+app.config.update(
+    SECRET_KEY=_secret,
+    WTF_CSRF_TIME_LIMIT=None,
+    SQLALCHEMY_DATABASE_URI=DB_URI,
+    MAX_CONTENT_LENGTH=1 * 1024 * 1024,
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=IS_PROD,
+    REMEMBER_COOKIE_HTTPONLY=True,
+    REMEMBER_COOKIE_SAMESITE="Lax",
+    REMEMBER_COOKIE_SECURE=IS_PROD,
+)
+
+if DB_URI.startswith("postgresql"):
+    app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
+        "connect_args": {"ssl_context": True, "timeout": 30},
+        "pool_size": 3,
+        "max_overflow": 2,
+        "pool_pre_ping": True,
+        "pool_recycle": 300,
+    }
+
+if IS_PROD:
+    # Trust one proxy hop (Vercel) for scheme and host.
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 csrf = CSRFProtect(app)
 Bootstrap5(app)
@@ -69,13 +106,37 @@ Bootstrap5(app)
 def handle_csrf_error(e):
     app.logger.warning(
         "CSRF failure on %s: %s (token_present=%s)",
-        request.path, e.description,
-        "csrf_token" in (request.form or {}),
+        request.path, e.description, "csrf_token" in (request.form or {}),
     )
     return render_template("400.html", reason=e.description, user=current_user), 400
 
 
-# -------------------------------- PAYMENT GATEWAY --------------------------------
+# ------------------------------------------------------------------------------
+# MONEY HELPERS
+# ------------------------------------------------------------------------------
+
+TWO_PLACES = Decimal("0.01")
+PKR_TO_PAISA = 100
+
+
+def money(value) -> Decimal:
+    """Convert any numeric value (Decimal, float, str) to a 2-place Decimal."""
+    return Decimal(str(value)).quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
+
+
+def to_gateway_amount(rupees) -> int:
+    """Convert rupees to the integer paisa amount Safepay expects."""
+    return int((money(rupees) * PKR_TO_PAISA).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def cart_total(items) -> Decimal:
+    return sum((money(i.product.price) * (i.qty or 1) for i in items), Decimal("0.00"))
+
+
+# ------------------------------------------------------------------------------
+# PAYMENT GATEWAY
+# ------------------------------------------------------------------------------
+
 safepay = Safepay({
     "environment": os.getenv("SAFEPAY_ENV", "sandbox"),
     "apiKey": os.getenv("API_KEY"),
@@ -83,29 +144,52 @@ safepay = Safepay({
     "webhookSecret": os.getenv("WEBHOOK_SECRET"),
 })
 
-PKR_TO_PAISA = 100
+
+def base_url() -> str:
+    """Public base URL used in payment redirects (not derived from the Host header if BASE_URL is set)."""
+    return (os.getenv("BASE_URL") or request.host_url).rstrip("/")
 
 
-def to_gateway_amount(rupees: float) -> int:
-    d = Decimal(str(rupees))
-    return int((d * PKR_TO_PAISA).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+# ------------------------------------------------------------------------------
+# FORMS
+# ------------------------------------------------------------------------------
 
-
-# -------------------------------- FORMS --------------------------------
 class RegisterForm(FlaskForm):
-    name = StringField("Name", validators=[DataRequired()])
-    email = StringField("Email", validators=[DataRequired(), Email()])
+    name = StringField("Name", validators=[DataRequired(), Length(max=250)])
+    email = StringField("Email", validators=[DataRequired(), Email(), Length(max=250)])
     password = PasswordField("Password", validators=[DataRequired(), Length(min=8, max=128)])
     submit = SubmitField("Sign Me Up!")
 
 
 class LoginForm(FlaskForm):
-    email = StringField("Email", validators=[DataRequired(), Email()])
-    password = PasswordField("Password", validators=[DataRequired()])
+    email = StringField("Email", validators=[DataRequired(), Email(), Length(max=250)])
+    password = PasswordField("Password", validators=[DataRequired(), Length(max=128)])
     submit = SubmitField("Login!")
 
 
-# -------------------------------- DATABASE -----------------------------
+class ShippingForm(FlaskForm):
+    full_name = StringField("Full name", validators=[DataRequired(), Length(max=120)])
+    phone = StringField(
+        "Phone number",
+        validators=[
+            DataRequired(),
+            Length(max=20),
+            Regexp(r"^\+?[0-9][0-9\s\-]{6,18}$", message="Enter a valid phone number."),
+        ],
+    )
+    address = StringField("Street address", validators=[DataRequired(), Length(max=250)])
+    city = StringField("City", validators=[DataRequired(), Length(max=80)])
+    submit = SubmitField("Continue to payment")
+
+
+# ------------------------------------------------------------------------------
+# DATABASE
+# ------------------------------------------------------------------------------
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 class Base(DeclarativeBase):
     pass
 
@@ -116,6 +200,7 @@ db.init_app(app)
 
 class User(UserMixin, db.Model):
     __tablename__ = "users"
+
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     name: Mapped[str] = mapped_column(String(250), nullable=False)
     email: Mapped[str] = mapped_column(String(250), unique=True, nullable=False)
@@ -124,73 +209,140 @@ class User(UserMixin, db.Model):
 
 class Product(db.Model):
     __tablename__ = "products"
+
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     title: Mapped[str] = mapped_column(String(50), nullable=False)
     img_url: Mapped[str] = mapped_column(String(500), nullable=False)
-    price: Mapped[float] = mapped_column(Float, nullable=False)
+    price: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
 
 
 class Cart(db.Model):
     __tablename__ = "cart_items"
     __table_args__ = (UniqueConstraint("user_id", "product_id", name="uq_cart_user_product"),)
+
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    name: Mapped[str] = mapped_column(String(250), nullable=False)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
     product_id: Mapped[int] = mapped_column(ForeignKey("products.id"), nullable=False)
     qty: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+
     product: Mapped["Product"] = relationship("Product")
+
+    @property
+    def name(self) -> str:
+        # Kept so existing templates that use `item.name` keep working.
+        return self.product.title
 
 
 class Order(db.Model):
     __tablename__ = "orders"
+
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
-    items_json: Mapped[str] = mapped_column(String(4000), nullable=False)
-    amount_rupees: Mapped[float] = mapped_column(Float, nullable=False)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
+    amount_rupees: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
     currency: Mapped[str] = mapped_column(String(3), nullable=False, default="PKR")
-    tracker_token: Mapped[str] = mapped_column(String(200), nullable=True)
+    tracker_token: Mapped[str] = mapped_column(String(200), nullable=True, index=True)
     order_ref: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
     paid: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     paid_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
 
+    ship_name: Mapped[str] = mapped_column(String(120), nullable=True)
+    ship_phone: Mapped[str] = mapped_column(String(20), nullable=True)
+    ship_address: Mapped[str] = mapped_column(String(250), nullable=True)
+    ship_city: Mapped[str] = mapped_column(String(80), nullable=True)
 
-if os.getenv("FLASK_ENV") != "production":
-    with app.app_context():
+    items: Mapped[list["OrderItem"]] = relationship(
+        "OrderItem", back_populates="order", cascade="all, delete-orphan"
+    )
+
+
+class OrderItem(db.Model):
+    """Price and title are copied at purchase time so later catalog edits never change past orders."""
+    __tablename__ = "order_items"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    order_id: Mapped[int] = mapped_column(
+        ForeignKey("orders.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    product_id: Mapped[int] = mapped_column(Integer, nullable=True)
+    title: Mapped[str] = mapped_column(String(50), nullable=False)
+    unit_price: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
+    qty: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+
+    order: Mapped["Order"] = relationship("Order", back_populates="items")
+
+
+# Creates any MISSING tables on startup. It never drops tables or touches existing data,
+# so after deleting tables in Neon the app recreates them on the next start.
+# (It does not alter existing tables: if you change a model later, use a migration tool.)
+with app.app_context():
+    try:
         db.create_all()
+    except Exception:
+        app.logger.exception("db.create_all() failed; check DATABASE_URL and database access")
 
-# -------------------------------- LOGIN MANAGER --------------------------------
+
+# ------------------------------------------------------------------------------
+# LOGIN MANAGER
+# ------------------------------------------------------------------------------
+
 login_manager = LoginManager()
 login_manager.init_app(app)
 login_manager.login_view = "login"
 
+# Used to equalise response time when the email does not exist.
+_DUMMY_HASH = generate_password_hash("not-a-real-password")
+
 
 @login_manager.user_loader
 def load_user(user_id):
-    return db.session.get(User, int(user_id))
+    try:
+        return db.session.get(User, int(user_id))
+    except (TypeError, ValueError):
+        return None
 
 
-# -------------------------------- HELPERS --------------------------------
+# ------------------------------------------------------------------------------
+# HELPERS
+# ------------------------------------------------------------------------------
+
 def get_cart_items():
     return db.session.execute(
-        db.select(Cart).where(Cart.user_id == current_user.id)
+        db.select(Cart).where(Cart.user_id == current_user.id).order_by(Cart.id)
     ).scalars().all()
 
 
-def serialize_items(items):
-    return json.dumps([
-        {"name": i.name, "price": i.product.price, "product_id": i.product_id, "qty": i.qty or 1}
-        for i in items
-    ])
+def _is_safe_next(target: str | None) -> bool:
+    """Only allow same-site relative paths (blocks //evil.com, /\\evil.com, absolute URLs)."""
+    if not target or not target.startswith("/") or target.startswith("//") or "\\" in target:
+        return False
+    host = urlparse(request.host_url)
+    resolved = urlparse(urljoin(request.host_url, target))
+    return resolved.scheme in ("http", "https") and resolved.netloc == host.netloc
+
+
+def _redirect_back(default_endpoint: str):
+    ref = request.referrer
+    if ref and urlparse(ref).netloc == urlparse(request.host_url).netloc:
+        return redirect(ref)
+    return redirect(url_for(default_endpoint))
+
+
+def _like_escape(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _find_order(order_ref, tracker=None):
     order = None
     if order_ref:
-        order = db.session.execute(db.select(Order).where(Order.order_ref == order_ref)).scalar()
+        order = db.session.execute(
+            db.select(Order).where(Order.order_ref == order_ref)
+        ).scalar()
     if order is None and tracker:
-        order = db.session.execute(db.select(Order).where(Order.tracker_token == tracker)).scalar()
+        order = db.session.execute(
+            db.select(Order).where(Order.tracker_token == tracker)
+        ).scalar()
     return order
 
 
@@ -199,16 +351,11 @@ def _extract_order_ref_from_request():
         request.values.get("order_id")
         or request.values.get("orderId")
         or request.values.get("order_ref")
-        or request.args.get("order_ref")
     )
 
 
 def _clear_cart_for_order(order):
-    try:
-        items = json.loads(order.items_json or "[]")
-    except json.JSONDecodeError:
-        items = []
-    product_ids = [it.get("product_id") for it in items if it.get("product_id")]
+    product_ids = [it.product_id for it in order.items if it.product_id]
     if product_ids:
         db.session.execute(
             db.delete(Cart).where(Cart.user_id == order.user_id, Cart.product_id.in_(product_ids))
@@ -217,7 +364,52 @@ def _clear_cart_for_order(order):
         db.session.execute(db.delete(Cart).where(Cart.user_id == order.user_id))
 
 
-# -------------------------------- ROUTES --------------------------------
+def _mark_paid(order) -> bool:
+    """Idempotently mark an order as paid. Returns True only if this call changed it."""
+    if order.paid:
+        return False
+    order.paid = True
+    order.status = "paid"
+    order.paid_at = utcnow()
+    _clear_cart_for_order(order)
+    db.session.commit()
+    return True
+
+
+def _add_to_cart(product) -> None:
+    """Add a product or bump its quantity. Safe against double-click races."""
+    for _attempt in range(2):
+        existing = db.session.execute(
+            db.select(Cart).where(Cart.user_id == current_user.id, Cart.product_id == product.id)
+        ).scalar()
+        if existing:
+            if (existing.qty or 1) >= MAX_QTY_PER_ITEM:
+                flash(f"You can order at most {MAX_QTY_PER_ITEM} of the same item.")
+                return
+            existing.qty = (existing.qty or 1) + 1
+            message = f"{product.title} quantity increased ✓"
+        else:
+            db.session.add(Cart(user_id=current_user.id, product_id=product.id, qty=1))
+            message = f"{product.title} added to cart ✓"
+        try:
+            db.session.commit()
+        except IntegrityError:
+            db.session.rollback()  # another request inserted the row first; retry as an increment
+            continue
+        flash(message)
+        return
+
+
+def _get_own_cart_item(item_id):
+    return db.session.execute(
+        db.select(Cart).where(Cart.id == item_id, Cart.user_id == current_user.id)
+    ).scalar()
+
+
+# ------------------------------------------------------------------------------
+# ROUTES: STOREFRONT & AUTH
+# ------------------------------------------------------------------------------
+
 @app.route("/")
 def home():
     return render_template("index.html", user=current_user)
@@ -228,14 +420,22 @@ def signup():
     reg_form = RegisterForm()
     if reg_form.validate_on_submit():
         email = reg_form.email.data.strip().lower()
-        user = db.session.execute(db.select(User).where(User.email == email)).scalar()
-        if user:
+        if db.session.execute(db.select(User).where(User.email == email)).scalar():
             flash("User already present. Try logging in.")
             return redirect(url_for("login"))
-        hashed_password = generate_password_hash(reg_form.password.data, method="pbkdf2:sha256", salt_length=8)
-        new_user = User(name=reg_form.name.data, email=email, password=hashed_password)
+
+        new_user = User(
+            name=reg_form.name.data.strip(),
+            email=email,
+            password=generate_password_hash(reg_form.password.data),
+        )
         db.session.add(new_user)
-        db.session.commit()
+        try:
+            db.session.commit()
+        except IntegrityError:
+            db.session.rollback()
+            flash("User already present. Try logging in.")
+            return redirect(url_for("login"))
         login_user(new_user)
         return redirect(url_for("home"))
     return render_template("signup.html", user=current_user, form=reg_form)
@@ -247,77 +447,77 @@ def login():
     if login_form.validate_on_submit():
         email = login_form.email.data.strip().lower()
         user = db.session.execute(db.select(User).where(User.email == email)).scalar()
-        if not user:
-            flash("Not found. Sign up instead.")
-            return redirect(url_for("signup"))
-        if not check_password_hash(user.password, login_form.password.data):
-            flash("Incorrect password.")
+
+        password_ok = check_password_hash(
+            user.password if user else _DUMMY_HASH, login_form.password.data
+        )
+        if user is None or not password_ok:
+            # One message for both cases so the form can't be used to discover registered emails.
+            flash("Invalid email or password.")
         else:
             login_user(user)
             next_url = request.args.get("next")
-            return redirect(next_url) if next_url and next_url.startswith("/") else redirect(url_for("home"))
+            return redirect(next_url if _is_safe_next(next_url) else url_for("home"))
     return render_template("login.html", user=current_user, form=login_form)
 
 
-@app.route("/logout")
+@app.route("/logout", methods=["GET", "POST"])
 def logout():
+    # GET is kept so existing nav links keep working. Prefer a POST form with a CSRF token in templates.
     logout_user()
     return redirect(url_for("home"))
 
 
 @app.route("/search")
 def search():
-    searched_item = request.args.get("search", "").strip()
+    searched_item = request.args.get("search", "").strip()[:100]
     products_list = db.session.execute(
-        db.select(Product).where(Product.title.ilike(f"%{searched_item}%"))
+        db.select(Product)
+        .where(Product.title.ilike(f"%{_like_escape(searched_item)}%", escape="\\"))
+        .order_by(Product.title)
+        .limit(100)
     ).scalars().all()
-    return render_template("product.html", user=current_user, product_name=searched_item, items=products_list)
+    return render_template(
+        "product.html", user=current_user, product_name=searched_item, items=products_list
+    )
 
+
+# ------------------------------------------------------------------------------
+# ROUTES: CART
+# ------------------------------------------------------------------------------
 
 @app.route("/cart")
 @login_required
 def cart():
     items = get_cart_items()
-    total = sum((item.product.price * (item.qty or 1)) for item in items)
-    return render_template("cart.html", user=current_user, items=items, total=total)
+    return render_template("cart.html", user=current_user, items=items, total=cart_total(items))
 
 
 @app.route("/cart/add/<int:item_id>", methods=["POST"])
 @login_required
 def add_to_cart(item_id):
     product = db.get_or_404(Product, item_id)
-    existing = db.session.execute(
-        db.select(Cart).where(Cart.user_id == current_user.id, Cart.product_id == product.id)
-    ).scalar()
-    if existing:
-        existing.qty = (existing.qty or 1) + 1
-        flash(f"{product.title} quantity increased ✓")
-    else:
-        db.session.add(Cart(name=product.title, user_id=current_user.id, product_id=product.id, qty=1))
-        flash(f"{product.title} added to cart ✓")
-    db.session.commit()
-    return redirect(request.referrer or url_for("search"))
+    _add_to_cart(product)
+    return _redirect_back("search")
 
 
-# -------------------- QUANTITY CONTROLS (new, no other route changed) --------------------
 @app.route("/cart/increase/<int:item_id>", methods=["POST"])
 @login_required
 def increase_qty(item_id):
-    item = db.session.execute(
-        db.select(Cart).where(Cart.id == item_id, Cart.user_id == current_user.id)
-    ).scalar()
+    item = _get_own_cart_item(item_id)
     if item:
-        item.qty = (item.qty or 1) + 1
-        db.session.commit()
+        if (item.qty or 1) >= MAX_QTY_PER_ITEM:
+            flash(f"You can order at most {MAX_QTY_PER_ITEM} of the same item.")
+        else:
+            item.qty = (item.qty or 1) + 1
+            db.session.commit()
     return redirect(url_for("cart"))
 
 
 @app.route("/cart/decrease/<int:item_id>", methods=["POST"])
 @login_required
 def decrease_qty(item_id):
-    item = db.session.execute(
-        db.select(Cart).where(Cart.id == item_id, Cart.user_id == current_user.id)
-    ).scalar()
+    item = _get_own_cart_item(item_id)
     if item:
         if (item.qty or 1) > 1:
             item.qty -= 1
@@ -330,36 +530,34 @@ def decrease_qty(item_id):
 @app.route("/cart/remove/<int:item_id>", methods=["POST"])
 @login_required
 def remove_from_cart(item_id):
-    item = db.session.execute(
-        db.select(Cart).where(Cart.id == item_id, Cart.user_id == current_user.id)
-    ).scalar()
+    item = _get_own_cart_item(item_id)
     if item:
         db.session.delete(item)
         db.session.commit()
-    flash("Item removed from cart.")
+        flash("Item removed from cart.")
     return redirect(url_for("cart"))
-# ----------------------------------------------------------------------------------------
 
 
-# ---- BUY: GET instead of POST, so login redirect + browser nav work cleanly ----
 @app.route("/buy/<int:item_id>", methods=["GET", "POST"])
 @login_required
 def buy(item_id):
-    """
-    Add item to cart (if not already present) and go straight to checkout.
-    Accepts GET so anonymous users can be redirected to /login?next=/buy/N,
-    then land back here cleanly after login — no CSRF race, no 405/400.
-    The underlying mutation is idempotent and scoped to current_user, so
-    GET is safe here (no CSRF exposure, no cross-user effect).
+    """Add an item to the cart (if absent) and go straight to checkout.
+
+    GET is allowed so the login redirect (/login?next=/buy/N) lands back here.
+    Because a GET that changes state can be triggered from another site
+    (e.g. an <img> tag), browsers that report Sec-Fetch-Site: cross-site are
+    redirected without changing the cart.
     """
     product = db.get_or_404(Product, item_id)
+
+    if request.method == "GET" and request.headers.get("Sec-Fetch-Site") == "cross-site":
+        return redirect(url_for("search"))
+
     existing = db.session.execute(
         db.select(Cart).where(Cart.user_id == current_user.id, Cart.product_id == product.id)
     ).scalar()
     if not existing:
-        db.session.add(Cart(name=product.title, user_id=current_user.id,
-                            product_id=product.id, qty=1))
-        db.session.commit()
+        _add_to_cart(product)
     return redirect(url_for("checkout"))
 
 
@@ -367,63 +565,101 @@ def buy(item_id):
 @login_required
 def checkout():
     items = get_cart_items()
-    total = sum((item.product.price * (item.qty or 1)) for item in items)
-    return render_template("checkout.html", items=items, total=total, user=current_user)
+    return render_template("checkout.html", items=items, total=cart_total(items), user=current_user)
 
 
-# ---------------------------------- PAYMENT ROUTES --------------------------------------
+# ------------------------------------------------------------------------------
+# ROUTES: SHIPPING & PAYMENT
+# ------------------------------------------------------------------------------
+
+@app.route("/shipping")
+@login_required
+def shipping():
+    items = get_cart_items()
+    if not items:
+        flash("Your cart is empty.")
+        return redirect(url_for("checkout"))
+    form = ShippingForm(full_name=current_user.name)
+    return render_template(
+        "shipping.html", user=current_user, form=form, items=items, total=cart_total(items)
+    )
+
+
 @app.route("/pay", methods=["POST"])
 @login_required
 def pay():
-    try:
-        loop = asyncio.get_event_loop()
-    except RuntimeError:
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-
     items = get_cart_items()
     if not items:
         flash("Your cart is empty.")
         return redirect(url_for("checkout"))
 
-    total_rupees = sum((item.product.price * (item.qty or 1)) for item in items)
-    order_ref = f"ORDER-{current_user.id}-{secrets.token_hex(8)}"
+    total = cart_total(items)
 
-    order = Order(user_id=current_user.id, items_json=serialize_items(items),
-                  amount_rupees=total_rupees, order_ref=order_ref)
+    # The existing checkout page posts here without shipping details:
+    # send the customer to the shipping step first.
+    if request.form.get("address") is None:
+        return redirect(url_for("shipping"))
+
+    form = ShippingForm()
+    if not form.validate_on_submit():
+        return render_template("shipping.html", user=current_user, form=form, items=items, total=total)
+
+    if total <= 0:
+        flash("Your order total is invalid.")
+        return redirect(url_for("checkout"))
+
+    order_ref = f"ORDER-{current_user.id}-{secrets.token_hex(8)}"
+    order = Order(
+        user_id=current_user.id,
+        amount_rupees=total,
+        order_ref=order_ref,
+        ship_name=form.full_name.data.strip(),
+        ship_phone=form.phone.data.strip(),
+        ship_address=form.address.data.strip(),
+        ship_city=form.city.data.strip(),
+        items=[
+            OrderItem(
+                product_id=i.product_id,
+                title=i.product.title,
+                unit_price=money(i.product.price),
+                qty=i.qty or 1,
+            )
+            for i in items
+        ],
+    )
     db.session.add(order)
     db.session.commit()
 
     try:
         payment_response = safepay.set_payment_details({
-            "amount": to_gateway_amount(total_rupees),
+            "amount": to_gateway_amount(total),
             "currency": "PKR",
         })
         token = payment_response["data"]["token"]
-    except Exception as exc:
+    except Exception:
         order.status = "failed"
         db.session.commit()
-        app.logger.exception("Safepay set_payment_details failed: %s", exc)
+        app.logger.exception("Safepay set_payment_details failed for %s", order_ref)
         flash("Could not start payment. Please try again.")
         return redirect(url_for("checkout"))
 
     order.tracker_token = token
     db.session.commit()
 
-    base_url = request.host_url.rstrip("/")
+    root = base_url()
     try:
         checkout_url = safepay.get_checkout_url({
             "beacon": token,
-            "cancelUrl": f"{base_url}{url_for('payment_cancel')}?order_ref={order_ref}",
-            "redirectUrl": f"{base_url}{url_for('payment_success')}?order_ref={order_ref}",
+            "cancelUrl": f"{root}{url_for('payment_cancel')}?order_ref={order_ref}",
+            "redirectUrl": f"{root}{url_for('payment_success')}?order_ref={order_ref}",
             "orderId": order_ref,
             "source": "custom",
             "webhooks": True,
         })
-    except Exception as exc:
+    except Exception:
         order.status = "failed"
         db.session.commit()
-        app.logger.exception("Safepay get_checkout_url failed: %s", exc)
+        app.logger.exception("Safepay get_checkout_url failed for %s", order_ref)
         flash("Could not start payment. Please try again.")
         return redirect(url_for("checkout"))
 
@@ -435,9 +671,8 @@ def pay():
 def payment_success():
     tracker = request.values.get("tracker")
     sig = request.values.get("sig")
-    order_ref = _extract_order_ref_from_request()
+    order = _find_order(_extract_order_ref_from_request(), tracker)
 
-    order = _find_order(order_ref, tracker)
     if order is None:
         flash("Order not found.")
         return redirect(url_for("home"))
@@ -446,22 +681,17 @@ def payment_success():
         abort(403)
 
     is_valid = False
-    if sig and tracker:
+    if sig and tracker and tracker == order.tracker_token:
         try:
             is_valid = safepay.is_signature_valid({"sig": sig, "tracker": tracker})
         except Exception:
             app.logger.exception("Safepay signature verification raised")
 
-    if is_valid and not order.paid:
-        order.paid = True
-        order.status = "paid"
-        order.paid_at = datetime.now(timezone.utc)
-        _clear_cart_for_order(order)
-        db.session.commit()
+    if is_valid:
+        _mark_paid(order)
         flash("Payment received. Thank you for your order!")
-        return redirect(url_for("home"))
-
-    flash("Payment submitted. Your order will be confirmed once Safepay notifies us.")
+    else:
+        flash("Payment submitted. Your order will be confirmed once Safepay notifies us.")
     return redirect(url_for("home"))
 
 
@@ -490,20 +720,27 @@ def webhook():
 
     try:
         ts = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-        now = datetime.now(timezone.utc)
-        if abs((now - ts).total_seconds()) > 24 * 3600:
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        if abs(utcnow() - ts) > WEBHOOK_TOLERANCE:
             return {"status": "stale timestamp"}, 400
     except (ValueError, TypeError):
         return {"status": "invalid timestamp"}, 400
 
+    webhook_secret = os.getenv("WEBHOOK_SECRET")
+    if not webhook_secret:
+        app.logger.error("WEBHOOK_SECRET is not configured")
+        return {"status": "error"}, 500
+
     try:
-        secret = base64.b64decode(os.environ["WEBHOOK_SECRET"])
+        secret = base64.b64decode(webhook_secret)
         mac = hmac.new(secret, digestmod=hashlib.sha256)
         mac.update(timestamp.encode())
         mac.update(b".")
         mac.update(raw_body)
         expected = "sha256=" + mac.hexdigest()
     except Exception:
+        app.logger.exception("Webhook signature computation failed")
         return {"status": "error"}, 400
 
     if not hmac.compare_digest(expected, signature):
@@ -521,37 +758,42 @@ def webhook():
     if not order:
         return {"status": "unknown order"}, 200
 
-    if order.paid and state in ("paid", "succeeded", "completed", "authorized"):
-        return {"status": "already paid"}, 200
-
-    if state in ("paid", "succeeded", "completed", "authorized"):
-        order.paid = True
-        order.status = "paid"
-        order.paid_at = datetime.now(timezone.utc)
-        _clear_cart_for_order(order)
-        db.session.commit()
-    elif state in ("failed", "declined"):
+    if state in PAID_STATES:
+        if not _mark_paid(order):
+            return {"status": "already paid"}, 200
+    elif order.paid:
+        # Never downgrade an order that has already been paid.
+        return {"status": "ignored"}, 200
+    elif state in FAILED_STATES:
         order.status = "failed"
         db.session.commit()
-    elif state in ("cancelled", "canceled"):
+    elif state in CANCELLED_STATES:
         order.status = "cancelled"
         db.session.commit()
 
     return {"status": "received"}, 200
 
 
+# ------------------------------------------------------------------------------
+# RESPONSE HOOKS & ERRORS
+# ------------------------------------------------------------------------------
+
 @app.after_request
 def _add_security_headers(response):
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    if IS_PROD:
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     return response
+
 
 @app.errorhandler(500)
 def handle_500(e):
+    db.session.rollback()
     app.logger.exception("Unhandled 500 on %s", request.path)
     return render_template("500.html", user=current_user), 500
 
-# ==================================================================================================================
+
 if __name__ == "__main__":
     app.run(debug=False)
