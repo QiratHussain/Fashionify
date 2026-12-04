@@ -841,6 +841,12 @@ def payment_cancel():
 @app.route("/webhook", methods=["POST"])
 @csrf.exempt
 def webhook():
+    app.logger.warning(
+    "WEBHOOK DEBUG: ts=%r sig=%r body=%r",
+    request.headers.get("x-sfpy-timestamp"),
+    request.headers.get("x-sfpy-signature"),
+    request.get_data(as_text=True)[:500]
+)
     raw_body = request.get_data()
     signature = request.headers.get("x-sfpy-signature", "")
     timestamp = request.headers.get("x-sfpy-timestamp", "")
